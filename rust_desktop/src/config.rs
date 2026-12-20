@@ -12,6 +12,20 @@ pub struct AppConfig {
     pub auto_sync: bool,
     #[serde(default)]
     pub last_phone_ip: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+}
+
+pub fn normalize_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("https://{}", trimmed))
+    }
 }
 
 pub fn generate_random_pin() -> String {
@@ -36,12 +50,14 @@ pub fn load_or_init_config() -> AppConfig {
     let path = get_config_path();
     if path.exists() {
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+            let clean = content.trim_start_matches('\u{feff}');
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(clean) {
                 // 校验 PIN 码是否有效（6位数字）
                 if cfg.pin_code.len() == 6 && cfg.pin_code.chars().all(|c| c.is_ascii_digit()) {
-                    // 更新可能变更的计算机名
+                    // 更新可能变更的计算机名并规范化公网地址
                     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows 电脑".to_string());
                     cfg.device_name = hostname;
+                    cfg.remote_url = cfg.remote_url.as_deref().and_then(normalize_remote_url);
                     return cfg;
                 }
             }
@@ -60,6 +76,7 @@ pub fn load_or_init_config() -> AppConfig {
         http_port: 18236,
         auto_sync: true,
         last_phone_ip: None,
+        remote_url: None,
     };
 
     save_config(&new_cfg);

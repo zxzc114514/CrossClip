@@ -14,7 +14,11 @@ pub fn get_local_lan_ips() -> Vec<String> {
                 || name_lower.contains("tap")
                 || name_lower.contains("tun")
                 || name_lower.contains("virtual")
-                || name_lower.contains("vEthernet")
+                || name_lower.contains("vethernet")
+                || name_lower.contains("wsl")
+                || name_lower.contains("hyper-v")
+                || name_lower.contains("vmware")
+                || name_lower.contains("docker")
                 || name_lower.contains("tailscale")
                 || name_lower.contains("zerotier")
             {
@@ -73,6 +77,10 @@ pub fn get_broadcast_addresses() -> Vec<String> {
                 || name_lower.contains("tun")
                 || name_lower.contains("virtual")
                 || name_lower.contains("vethernet")
+                || name_lower.contains("wsl")
+                || name_lower.contains("hyper-v")
+                || name_lower.contains("vmware")
+                || name_lower.contains("docker")
                 || name_lower.contains("tailscale")
                 || name_lower.contains("zerotier")
             {

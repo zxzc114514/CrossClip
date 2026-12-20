@@ -270,7 +270,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnRefreshScan.setOnClickListener {
-            Toast.makeText(this, "正在重新扫描局域网电脑...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "正在刷新局域网与公网同步通道...", Toast.LENGTH_SHORT).show()
             val service = SyncForegroundService.instance
             if (service != null) {
                 service.triggerRescan()
@@ -282,32 +282,36 @@ class MainActivity : AppCompatActivity() {
         tvToggleManualIp.setOnClickListener {
             if (llManualIpContainer.visibility == View.VISIBLE) {
                 llManualIpContainer.visibility = View.GONE
+                tvToggleManualIp.text = "公网穿透 / 手动地址设置 ▾"
             } else {
                 llManualIpContainer.visibility = View.VISIBLE
+                tvToggleManualIp.text = "收起公网穿透 / 手动地址设置 ▴"
             }
         }
 
         btnApplyManualIp.setOnClickListener {
-            val ip = etManualIp.text.toString().trim()
-            if (ip.isEmpty()) {
-                Toast.makeText(this, "请输入电脑的有效 IP 地址", Toast.LENGTH_SHORT).show()
+            val rawAddr = etManualIp.text.toString().trim()
+            val service = SyncForegroundService.instance ?: return@setOnClickListener
+            if (rawAddr.isEmpty()) {
+                service.saveRemoteUrl("")
+                Toast.makeText(this, "已清空公网穿透地址，仅使用局域网模式", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val service = SyncForegroundService.instance
-            if (service != null) {
-                val pin = etPinCode.text.toString().trim().ifEmpty { service.pinCode }
-                if (pin.isEmpty()) {
-                    Toast.makeText(this, "请先输入 6 位 PIN 码", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                service.connectWithPin(ip, pin) { success, statusCode, name ->
-                    if (success) {
-                        Toast.makeText(this, "已连接至电脑: $name", Toast.LENGTH_SHORT).show()
-                    } else if (statusCode == 403) {
-                        Toast.makeText(this, "PIN 码不匹配，请核对电脑托盘显示的 6 位数字", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "连接超时，请确认电脑 IP 与防火墙状态", Toast.LENGTH_SHORT).show()
-                    }
+            val normalized = com.crossclip.app.network.HttpUploader.normalizeBaseUrl(rawAddr)
+            if (com.crossclip.app.network.HttpUploader.isRemoteBaseUrl(normalized)) {
+                service.saveRemoteUrl(normalized)
+            }
+            val pin = etPinCode.text.toString().trim().ifEmpty { service.pinCode }
+            if (pin.length != 6) {
+                Toast.makeText(this, "地址已保存，请输入 6 位 PIN 码后连接", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            service.connectWithEndpoint(normalized, pin) { success, statusCode, name ->
+                when {
+                    success -> Toast.makeText(this, "已连接至电脑: $name", Toast.LENGTH_SHORT).show()
+                    statusCode == 403 -> Toast.makeText(this, "PIN 码不匹配，请核对电脑托盘 6 位数字", Toast.LENGTH_LONG).show()
+                    statusCode == 429 -> Toast.makeText(this, "连续输错次数过多，已锁定 5 分钟", Toast.LENGTH_LONG).show()
+                    else -> Toast.makeText(this, "连接超时，请确认隧道或电脑端正在运行", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -388,22 +392,22 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            var targetIp = service.currentPcIp
-            if (targetIp.isEmpty()) {
+            var targetEndpoint = service.currentBaseUrl
+            if (targetEndpoint.isEmpty()) {
                 val devices = service.getDiscoveredDeviceList()
-                targetIp = devices.firstOrNull { it.deviceId == service.currentTargetDeviceId }?.ip
+                val lanIp = devices.firstOrNull { it.deviceId == service.currentTargetDeviceId }?.ip
                     ?: devices.firstOrNull()?.ip
-                    ?: service.lastSavedPcIp
-            }
-            if (targetIp.isEmpty()) {
-                val manualIp = etManualIp.text.toString().trim()
-                if (manualIp.isNotEmpty()) {
-                    targetIp = manualIp
+                    ?: ""
+                targetEndpoint = when {
+                    lanIp.isNotEmpty() -> lanIp
+                    service.remoteUrl.isNotEmpty() -> service.remoteUrl
+                    service.lastSavedPcIp.isNotEmpty() -> service.lastSavedPcIp
+                    else -> etManualIp.text.toString().trim()
                 }
             }
 
-            if (targetIp.isEmpty()) {
-                Toast.makeText(this, "尚未发现电脑，请确认电脑已启动 CrossClip 或手动指定 IP", Toast.LENGTH_LONG).show()
+            if (targetEndpoint.isEmpty()) {
+                Toast.makeText(this, "未找到电脑，请展开下方填写公网域名或局域网 IP", Toast.LENGTH_LONG).show()
                 llManualIpContainer.visibility = View.VISIBLE
                 return@setOnClickListener
             }
@@ -411,19 +415,23 @@ class MainActivity : AppCompatActivity() {
             btnConnectPc.isEnabled = false
             btnConnectPc.text = "握手中..."
 
-            service.connectWithPin(targetIp, pin) { success, statusCode, name ->
+            service.connectWithEndpoint(targetEndpoint, pin) { success, statusCode, name ->
                 btnConnectPc.isEnabled = true
-                if (success) {
-                    btnConnectPc.text = "连接电脑"
-                    Toast.makeText(this, "已连接至 $name", Toast.LENGTH_SHORT).show()
-                } else if (statusCode == 403) {
-                    btnConnectPc.text = "连接电脑"
-                    etPinCode.isEnabled = true
-                    Toast.makeText(this, "PIN 码不匹配，请右键电脑右下角托盘核对 6 位 PIN 码", Toast.LENGTH_LONG).show()
-                } else {
-                    btnConnectPc.text = "连接电脑"
-                    etPinCode.isEnabled = true
-                    Toast.makeText(this, "连接超时，请确认手机与电脑处于同一局域网", Toast.LENGTH_SHORT).show()
+                btnConnectPc.text = "连接电脑"
+                when {
+                    success -> Toast.makeText(this, "已连接至 $name", Toast.LENGTH_SHORT).show()
+                    statusCode == 403 -> {
+                        etPinCode.isEnabled = true
+                        Toast.makeText(this, "PIN 码不匹配，请右键电脑托盘核对 6 位数字", Toast.LENGTH_LONG).show()
+                    }
+                    statusCode == 429 -> {
+                        etPinCode.isEnabled = true
+                        Toast.makeText(this, "尝试次数过多，已触发防爆破锁定 5 分钟", Toast.LENGTH_LONG).show()
+                    }
+                    else -> {
+                        etPinCode.isEnabled = true
+                        Toast.makeText(this, "连接超时，请确认电脑端与公网隧道均已开启", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -502,9 +510,15 @@ class MainActivity : AppCompatActivity() {
             etPinCode.setText(savedPin)
         }
 
+        val savedRemote = if (sp.contains("remote_url")) {
+            sp.getString("remote_url", "") ?: ""
+        } else {
+            SyncForegroundService.DEFAULT_REMOTE_URL
+        }
         val lastIp = sp.getString("last_pc_ip", "") ?: ""
-        if (lastIp.isNotEmpty()) {
-            etManualIp.setText(lastIp)
+        val displayAddr = savedRemote.ifEmpty { lastIp }
+        if (displayAddr.isNotEmpty()) {
+            etManualIp.setText(displayAddr)
         }
     }
 
@@ -587,8 +601,12 @@ class MainActivity : AppCompatActivity() {
                     val liveTarget = deviceList.firstOrNull { it.deviceId == service.currentTargetDeviceId }
                         ?: deviceList.firstOrNull { service.currentPcIp.isNotEmpty() && it.ip == service.currentPcIp }
                         ?: deviceList.firstOrNull()
-                    val activeIp = if (service.connectionState == 1) {
-                        service.currentPcIp
+                    val activeDisplayAddr = if (service.connectionState == 1) {
+                        if (service.currentChannelMode == "REMOTE") {
+                            com.crossclip.app.network.HttpUploader.displayHost(service.currentBaseUrl)
+                        } else {
+                            service.currentPcIp
+                        }
                     } else {
                         liveTarget?.ip ?: ""
                     }
@@ -598,47 +616,71 @@ class MainActivity : AppCompatActivity() {
                         liveTarget?.name ?: pcName
                     }
 
-                    if (activeIp.isNotEmpty() && (service.connectionState == 1 || liveTarget != null)) {
+                    if (activeDisplayAddr.isNotEmpty() && (service.connectionState == 1 || liveTarget != null)) {
+                        val modePrefix = if (service.connectionState == 1 && service.currentChannelMode == "REMOTE") {
+                            "公网穿透"
+                        } else if (service.connectionState == 1) {
+                            "局域网直连"
+                        } else {
+                            "局域网发现"
+                        }
                         if (devCount > 1) {
-                            tvDiscoveredDevice.text = "在线设备 ($devCount 台): $activeName · $activeIp"
+                            tvDiscoveredDevice.text = "$modePrefix · $activeName ($activeDisplayAddr)"
                             btnSwitchDevice.visibility = View.VISIBLE
                             btnSwitchDevice.text = "切换 ($devCount)"
                         } else {
-                            tvDiscoveredDevice.text = "在线设备: $activeName · $activeIp"
-                            btnSwitchDevice.visibility = View.VISIBLE
-                            btnSwitchDevice.text = "选择"
+                            tvDiscoveredDevice.text = "$modePrefix · $activeName ($activeDisplayAddr)"
+                            btnSwitchDevice.visibility = if (devCount > 0) View.VISIBLE else View.GONE
+                            btnSwitchDevice.text = "切换"
                         }
-                        tvDiscoveredDevice.setTextColor(Color.parseColor("#0D131A"))
+                        tvDiscoveredDevice.setTextColor(Color.parseColor("#121211"))
                     } else {
                         if (devCount > 0) {
                             tvDiscoveredDevice.text = "发现在线电脑 ($devCount 台)，点击选择"
-                            tvDiscoveredDevice.setTextColor(Color.parseColor("#0D131A"))
+                            tvDiscoveredDevice.setTextColor(Color.parseColor("#121211"))
                             btnSwitchDevice.visibility = View.VISIBLE
                             btnSwitchDevice.text = "选择 ($devCount)"
                         } else {
-                            val hint = if (service.lastSavedPcIp.isNotEmpty()) {
+                            val hint = if (service.remoteUrl.isNotEmpty()) {
+                                "公网通道就绪 · ${com.crossclip.app.network.HttpUploader.displayHost(service.remoteUrl)}"
+                            } else if (service.lastSavedPcIp.isNotEmpty()) {
                                 "等待历史电脑 (${service.lastSavedPcIp}) 上线..."
                             } else {
                                 "正在扫描当前 Wi-Fi 局域网内的电脑..."
                             }
                             tvDiscoveredDevice.text = hint
-                            tvDiscoveredDevice.setTextColor(Color.parseColor("#475569"))
+                            tvDiscoveredDevice.setTextColor(Color.parseColor("#4A4945"))
                             btnSwitchDevice.visibility = View.GONE
                         }
                     }
 
                     when (service.connectionState) {
                         1 -> {
-                            tvStatus.text = "● 已连接 · $pcName (${service.currentPcIp})"
-                            tvStatus.setTextColor(Color.parseColor("#059669"))
+                            val channelLabel = if (service.currentChannelMode == "REMOTE") "公网通道" else "局域网直连"
+                            tvStatus.text = "● 已连接 ($channelLabel) · $pcName"
+                            tvStatus.setTextColor(Color.parseColor("#0D7A53"))
                             llConnectedBar.visibility = View.VISIBLE
                             llPinInputRow.visibility = View.GONE
-                            tvToggleManualIp.visibility = View.GONE
-                            llManualIpContainer.visibility = View.GONE
+                            tvToggleManualIp.visibility = View.VISIBLE
+                            tvConnectedSummary.text = if (service.currentChannelMode == "REMOTE") {
+                                "已通过公网加密隧道连接，支持任意 Wi-Fi 与 4G/5G 流量"
+                            } else {
+                                "局域网极速直连中，切流量或跨网将自动无缝切至公网"
+                            }
                         }
                         2 -> {
                             tvStatus.text = "● PIN 码不匹配，请核对电脑端 6 位 PIN 码后重连"
-                            tvStatus.setTextColor(Color.parseColor("#DC2626"))
+                            tvStatus.setTextColor(Color.parseColor("#B4422A"))
+                            llConnectedBar.visibility = View.GONE
+                            llPinInputRow.visibility = View.VISIBLE
+                            tvToggleManualIp.visibility = View.VISIBLE
+                            btnConnectPc.text = "连接电脑"
+                            btnConnectPc.isEnabled = true
+                            etPinCode.isEnabled = true
+                        }
+                        3 -> {
+                            tvStatus.text = "● 输错次数过多触发防爆破锁定，请 5 分钟后重试"
+                            tvStatus.setTextColor(Color.parseColor("#B4422A"))
                             llConnectedBar.visibility = View.GONE
                             llPinInputRow.visibility = View.VISIBLE
                             tvToggleManualIp.visibility = View.VISIBLE
@@ -648,7 +690,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         -1 -> {
                             tvStatus.text = "● 正在执行 AES-256-GCM 密文挑战握手..."
-                            tvStatus.setTextColor(Color.parseColor("#D97706"))
+                            tvStatus.setTextColor(Color.parseColor("#B87900"))
                             llConnectedBar.visibility = View.GONE
                             llPinInputRow.visibility = View.VISIBLE
                             btnConnectPc.text = "握手中..."
@@ -661,12 +703,12 @@ class MainActivity : AppCompatActivity() {
                             btnConnectPc.text = "连接电脑"
                             btnConnectPc.isEnabled = true
                             etPinCode.isEnabled = true
-                            if (liveTarget != null) {
-                                tvStatus.text = "● 已发现电脑，输入 6 位 PIN 码即可建立加密连接"
-                                tvStatus.setTextColor(Color.parseColor("#1E40AF"))
+                            if (liveTarget != null || service.remoteUrl.isNotEmpty()) {
+                                tvStatus.text = "● 通道就绪，输入电脑 6 位 PIN 码即可建立加密连接"
+                                tvStatus.setTextColor(Color.parseColor("#121211"))
                             } else {
-                                tvStatus.text = "● 尚未连接电脑，回到局域网后将自动秒连"
-                                tvStatus.setTextColor(Color.parseColor("#475569"))
+                                tvStatus.text = "● 尚未连接电脑，请配置公网域名或回到同一局域网"
+                                tvStatus.setTextColor(Color.parseColor("#4A4945"))
                             }
                         }
                     }
@@ -704,28 +746,28 @@ class MainActivity : AppCompatActivity() {
         when (ShizukuClipboardManager.getState()) {
             ShizukuClipboardManager.State.READY -> {
                 if (ShizukuClipboardManager.isDaemonAliveOnly()) {
-                    tvShizukuBadge.text = "● 独立守护运行中 (免疫断网)"
-                    tvShizukuBadge.setTextColor(Color.parseColor("#059669"))
-                    tvShizukuDesc.text = "Shizuku 已退出，但 UID 2000 独立守护进程仍在后台常驻，100% 保持无感剪贴板同步。"
+                    tvShizukuBadge.text = "● 独立守护运行中"
+                    tvShizukuBadge.setTextColor(Color.parseColor("#0D7A53"))
+                    tvShizukuDesc.text = "Shizuku 已退出，但 UID 2000 独立守护进程仍在后台常驻，切流量也 100% 保持无感同步。"
                 } else {
-                    tvShizukuBadge.text = "● 特权直连 + 独立守护双激活"
-                    tvShizukuBadge.setTextColor(Color.parseColor("#059669"))
-                    tvShizukuDesc.text = "已激活 Shizuku 与 UID 2000 独立守护双通道，即便离开 Wi-Fi 无线调试关闭也不断连。"
+                    tvShizukuBadge.text = "● 特权与独立守护双激活"
+                    tvShizukuBadge.setTextColor(Color.parseColor("#0D7A53"))
+                    tvShizukuDesc.text = "已激活 Shizuku 与 UID 2000 独立守护双通道，离开 Wi-Fi 无线调试关闭也不掉权。"
                 }
                 btnShizukuAuth.text = "链路自检"
                 btnShizukuAuth.isEnabled = true
             }
             ShizukuClipboardManager.State.UNAUTHORIZED -> {
                 tvShizukuBadge.text = "● 待授权"
-                tvShizukuBadge.setTextColor(Color.parseColor("#D97706"))
+                tvShizukuBadge.setTextColor(Color.parseColor("#B87900"))
                 tvShizukuDesc.text = "检测到 Shizuku 正在运行，点击右侧按钮授权即可驻留 UID 2000 独立守护进程。"
                 btnShizukuAuth.text = "去授权"
                 btnShizukuAuth.isEnabled = true
             }
             ShizukuClipboardManager.State.NOT_RUNNING -> {
                 tvShizukuBadge.text = "● 待激活 (开机仅需一次)"
-                tvShizukuBadge.setTextColor(Color.parseColor("#475569"))
-                tvShizukuDesc.text = "首次启动一次 Shizuku 即可注入独立 Shell 守护进程；只要手机不重启，后续Shizuku 关机也不影响同步。"
+                tvShizukuBadge.setTextColor(Color.parseColor("#4A4945"))
+                tvShizukuDesc.text = "首次启动一次 Shizuku 即可注入独立 Shell 守护进程；只要手机不重启，后续关闭 Shizuku 也不影响同步。"
                 btnShizukuAuth.text = "打开 Shizuku"
                 btnShizukuAuth.isEnabled = true
             }

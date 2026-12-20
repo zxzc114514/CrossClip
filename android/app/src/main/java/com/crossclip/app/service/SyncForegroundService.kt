@@ -55,6 +55,7 @@ class SyncForegroundService : Service() {
         const val CHANNEL_ID = "cross_clip_silent_v2"
         const val NOTIFICATION_ID = 1001
         const val ACTION_MANUAL_SEND = "com.crossclip.app.ACTION_MANUAL_SEND"
+        const val DEFAULT_REMOTE_URL = ""
 
         @Volatile
         var instance: SyncForegroundService? = null
@@ -78,23 +79,44 @@ class SyncForegroundService : Service() {
     // 连接事务令牌，避免旧 IP 超时回调覆盖新连接状态
     private val connectTokenCounter = java.util.concurrent.atomic.AtomicLong(0)
 
+    @Volatile
     var currentTargetDeviceId: String = ""
         private set
+    @Volatile
     var lastSavedPcIp: String = ""
         private set
+    @Volatile
     var currentPcIp: String = ""
         private set
+    @Volatile
     var currentHttpPort: Int = 18236
         private set
+    @Volatile
     var currentPcName: String = "未连接"
         private set
+    @Volatile
     var pinCode: String = ""
         private set
+    @Volatile
+    var remoteUrl: String = DEFAULT_REMOTE_URL
+        private set
+    @Volatile
+    var currentBaseUrl: String = ""
+        private set
+    @Volatile
+    var currentChannelMode: String = ""
+        private set
+    @Volatile
+    private var pendingBaseUrl: String = ""
 
-    // 连接状态: 0=未连接/搜索中, 1=已连接, 2=PIN码错误, -1=连接中
+    // 连接状态: 0=未连接/搜索中, 1=已连接, 2=PIN码错误, 3=限流锁定(429), -1=连接中
     @Volatile
     var connectionState: Int = 0
         private set
+
+    private val consecutiveHeartbeatFailures = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var lastRemoteFallbackScheduledAt = 0L
 
     private var deviceId: String = "android_phone"
     private var deviceName: String = "安卓手机"
@@ -138,10 +160,7 @@ class SyncForegroundService : Service() {
 
         loadPreferences()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("正在自动搜索局域网电脑..."))
-        registerScreenStateReceiver()
-        registerNetworkCallback()
-        startHeartbeat()
+        startForeground(NOTIFICATION_ID, buildNotification("正在建立双通道加密连接..."))
 
         // 启动本地微型 HTTP 服务端 (监听端口 18237)
         localHttpServer = LocalHttpServer(
@@ -175,7 +194,11 @@ class SyncForegroundService : Service() {
         )
         localHttpServer?.start()
 
+        // 必须先初始化 sseClient/lanDiscovery/nsdHelper，再注册网络与广播回调
         initNetwork()
+        registerScreenStateReceiver()
+        registerNetworkCallback()
+        startHeartbeat()
     }
 
     private fun maybeUpdateHeartbeatNotification() {
@@ -193,35 +216,40 @@ class SyncForegroundService : Service() {
         heartbeatExecutor = executor
         executor.scheduleWithFixedDelay({
             heartbeatCount++
-            DebugLogger.log("HEARTBEAT", "后台守护心跳计数: $heartbeatCount (已连接=$connectionState, PC=$currentPcIp)")
-            if (currentPcIp.isNotEmpty() && pinCode.isNotEmpty()) {
-                HttpUploader.sendHeartbeat(currentPcIp, currentHttpPort, pinCode, deviceId, deviceName, 18237) { ok ->
+            DebugLogger.log("HEARTBEAT", "后台守护心跳计数: $heartbeatCount (state=$connectionState, mode=$currentChannelMode, url=$currentBaseUrl)")
+            if (connectionState == 1 && currentBaseUrl.isNotEmpty() && pinCode.isNotEmpty()) {
+                val activeUrl = currentBaseUrl
+                HttpUploader.sendHeartbeatByUrl(activeUrl, pinCode, deviceId, deviceName, 18237) { ok, statusCode ->
+                    if (activeUrl != currentBaseUrl) return@sendHeartbeatByUrl
                     if (ok && connectionState == 1) {
+                        consecutiveHeartbeatFailures.set(0)
                         val now = System.currentTimeMillis()
-                        val devId = if (currentTargetDeviceId.isNotEmpty()) currentTargetDeviceId else "pc_${currentPcIp.replace('.', '_')}"
-                        val dev = discoveredDevices[devId]
-                        if (dev != null) {
-                            dev.lastSeen = now
-                        } else {
-                            discoveredDevices[devId] = DiscoveredDevice(devId, currentPcName, currentPcIp, currentHttpPort, now)
+                        if (!HttpUploader.isRemoteBaseUrl(activeUrl) && currentPcIp.isNotEmpty()) {
+                            val devId = if (currentTargetDeviceId.isNotEmpty()) currentTargetDeviceId else "pc_${currentPcIp.replace('.', '_')}"
+                            val dev = discoveredDevices[devId]
+                            if (dev != null) {
+                                dev.lastSeen = now
+                            } else {
+                                discoveredDevices[devId] = DiscoveredDevice(devId, currentPcName, currentPcIp, currentHttpPort, now)
+                            }
                         }
+                    } else if (statusCode == 403) {
+                        DebugLogger.log("HEARTBEAT", "心跳鉴权失败 (403)，停止重连并提示核对 PIN")
+                        handleAuthErrorState(2, "PIN 码已变更或不匹配，请重新输入")
+                    } else if (statusCode == 429) {
+                        DebugLogger.log("HEARTBEAT", "心跳触发限流锁定 (429)")
+                        handleAuthErrorState(3, "尝试次数过多已锁定，请 5 分钟后重试")
                     } else if (!ok && connectionState == 1) {
-                        DebugLogger.log("HEARTBEAT", "心跳上报失败，电脑端已离线，立即切断半开连接并触发快速重连")
-                        connectTokenCounter.incrementAndGet()
-                        if (::sseClient.isInitialized) {
-                            sseClient.disconnect(notifyChange = false)
+                        val fails = consecutiveHeartbeatFailures.incrementAndGet()
+                        DebugLogger.log("HEARTBEAT", "心跳超时/抖动 (第 $fails/3 次, url=$activeUrl)")
+                        if (fails >= 3) {
+                            DebugLogger.log("HEARTBEAT", "连续 3 次心跳失败，判定当前通道失活，切换通道或重连")
+                            val wasLan = currentChannelMode == "LAN"
+                            mainHandler.post {
+                                updateNotification("通道重连中，正在切换可用链路...")
+                            }
+                            resetChannelAndReconnect("连续3次心跳超时", preferRemoteImmediately = wasLan && remoteUrl.isNotEmpty())
                         }
-                        if (currentPcIp.isNotEmpty()) {
-                            lastSavedPcIp = currentPcIp
-                        }
-                        connectionState = 0
-                        lanDiscovery.isConnected = false
-                        currentPcIp = ""
-                        currentPcName = "未连接"
-                        mainHandler.post {
-                            updateNotification("正在重新搜索局域网电脑...")
-                        }
-                        triggerFastReconnect("心跳超时")
                     }
                 }
             } else if (connectionState == 0 && pinCode.isNotEmpty()) {
@@ -230,7 +258,76 @@ class SyncForegroundService : Service() {
             mainHandler.post {
                 maybeUpdateHeartbeatNotification()
             }
-        }, 12, 12, TimeUnit.SECONDS)
+        }, 15, 15, TimeUnit.SECONDS)
+    }
+
+    private fun handleAuthErrorState(newState: Int, notifyMsg: String) {
+        connectTokenCounter.incrementAndGet()
+        consecutiveHeartbeatFailures.set(0)
+        pendingBaseUrl = ""
+        if (::sseClient.isInitialized) {
+            sseClient.disconnect(notifyChange = false)
+        }
+        connectionState = newState
+        if (::lanDiscovery.isInitialized) {
+            lanDiscovery.isConnected = false
+        }
+        currentBaseUrl = ""
+        currentChannelMode = ""
+        mainHandler.post {
+            updateNotification(notifyMsg)
+        }
+    }
+
+    /**
+     * 复位已失效通道状态并立即触发双通道重连（严格保留 403/429 鉴权拒绝态，避免错 PIN 死循环撞库）
+     */
+    private fun resetChannelAndReconnect(reason: String, preferRemoteImmediately: Boolean = false) {
+        workerExecutor.execute {
+            if (connectionState == 2 || connectionState == 3) {
+                DebugLogger.log("FAST_RECONNECT", "当前处于鉴权拒绝/限流态 (state=$connectionState)，跳过自动复位重连 ($reason)")
+                return@execute
+            }
+            connectTokenCounter.incrementAndGet()
+            consecutiveHeartbeatFailures.set(0)
+            pendingBaseUrl = ""
+            if (::sseClient.isInitialized) {
+                sseClient.disconnect(notifyChange = false)
+            }
+            if (currentPcIp.isNotEmpty() && currentChannelMode == "LAN") {
+                lastSavedPcIp = currentPcIp
+            }
+            connectionState = 0
+            if (::lanDiscovery.isInitialized) {
+                lanDiscovery.isConnected = false
+            }
+            currentBaseUrl = ""
+            currentChannelMode = ""
+            triggerFastReconnect(reason, preferRemoteImmediately = preferRemoteImmediately)
+        }
+    }
+
+    private fun isOnWifiOrEthernet(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasActiveInternet(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private val workerExecutor = Executors.newSingleThreadExecutor { r ->
@@ -238,19 +335,56 @@ class SyncForegroundService : Service() {
     }
 
     /**
-     * 毫秒级快速重连：优先对历史电脑 IP 发起单点密文挑战握手，并同步唤醒 UDP 脉冲与子网扫描
+     * 双通道无感重连：Wi-Fi 下优先尝试局域网直连，1.6 秒未命中则无缝回退公网 HTTPS 通道；
+     * 移动 4G/5G 流量下 0 延迟直连公网 HTTPS 通道。
      */
-    fun triggerFastReconnect(reason: String) {
+    fun triggerFastReconnect(reason: String, preferRemoteImmediately: Boolean = false) {
         workerExecutor.execute {
+            if (pinCode.isEmpty() || connectionState == 1 || connectionState == 2 || connectionState == 3) {
+                return@execute
+            }
+            val onWifi = isOnWifiOrEthernet()
             val hintIp = lastSavedPcIp.ifEmpty { currentPcIp }
-            DebugLogger.log("FAST_RECONNECT", "触发快速重连 ($reason): state=$connectionState, hintIp=$hintIp, pin.len=${pinCode.length}")
-            if (hintIp.isNotEmpty() && pinCode.isNotEmpty() && connectionState != 1) {
-                val targetId = currentTargetDeviceId.ifEmpty { "pc_${hintIp.replace('.', '_')}" }
-                val targetName = if (currentPcName.isNotEmpty() && currentPcName != "未连接") currentPcName else "Windows 电脑"
-                onDeviceDiscovered(targetId, targetName, hintIp, currentHttpPort)
+            DebugLogger.log("FAST_RECONNECT", "触发双通道重连 ($reason): state=$connectionState, onWifi=$onWifi, hintIp=$hintIp, remoteUrl=$remoteUrl")
+
+            if (!onWifi || preferRemoteImmediately) {
+                if (remoteUrl.isNotEmpty()) {
+                    if (connectionState == -1 && pendingBaseUrl == remoteUrl) {
+                        return@execute
+                    }
+                    connectToEndpointInternal(remoteUrl, pinCode, isAuto = true, callback = null)
+                }
+                return@execute
+            }
+
+            // Wi-Fi 环境下优先探测局域网直连
+            if (hintIp.isNotEmpty()) {
+                val lanBase = HttpUploader.normalizeBaseUrl(hintIp, currentHttpPort)
+                if (!(connectionState == -1 && pendingBaseUrl == lanBase)) {
+                    connectToEndpointInternal(lanBase, pinCode, isAuto = true, callback = null)
+                }
             }
             if (::lanDiscovery.isInitialized) {
                 lanDiscovery.requestImmediateScan(hintIp)
+            }
+
+            // 若配置了公网穿透地址，1.6 秒内局域网未连上则无缝切公网 HTTPS 兜底（不打断已在进行的公网握手）
+            if (remoteUrl.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                if (now - lastRemoteFallbackScheduledAt >= 1400L) {
+                    lastRemoteFallbackScheduledAt = now
+                    mainHandler.postDelayed({
+                        workerExecutor.execute {
+                            if (connectionState != 1 && connectionState != 2 && connectionState != 3
+                                && remoteUrl.isNotEmpty() && pinCode.isNotEmpty()
+                                && !(connectionState == -1 && pendingBaseUrl == remoteUrl)
+                            ) {
+                                DebugLogger.log("FAST_RECONNECT", "局域网未命中，无缝切换至公网穿透通道: $remoteUrl")
+                                connectToEndpointInternal(remoteUrl, pinCode, isAuto = true, callback = null)
+                            }
+                        }
+                    }, 1600L)
+                }
             }
         }
     }
@@ -258,68 +392,92 @@ class SyncForegroundService : Service() {
     private fun registerNetworkCallback() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                .build()
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    DebugLogger.log("NET_CALLBACK", "局域网网络已就绪 (onAvailable): $network")
+                    val onWifi = isOnWifiOrEthernet()
+                    DebugLogger.log("NET_CALLBACK", "系统默认网络已就绪 (onAvailable, onWifi=$onWifi): $network")
                     val checkAndReconnect = Runnable {
                         workerExecutor.execute {
-                            if (connectionState == 1 && currentPcIp.isNotEmpty() && pinCode.isNotEmpty()) {
-                                HttpUploader.sendHeartbeat(currentPcIp, currentHttpPort, pinCode, deviceId, deviceName, 18237) { ok ->
-                                    if (!ok) {
-                                        DebugLogger.log("NET_CALLBACK", "网络切换后原连接探活失败，立即重置并重连")
-                                        connectTokenCounter.incrementAndGet()
-                                        if (::sseClient.isInitialized) {
-                                            sseClient.disconnect(notifyChange = false)
+                            if (connectionState == 2 || connectionState == 3) return@execute
+                            if (connectionState == 1 && currentBaseUrl.isNotEmpty() && pinCode.isNotEmpty()) {
+                                val activeUrl = currentBaseUrl
+                                HttpUploader.sendHeartbeatByUrl(activeUrl, pinCode, deviceId, deviceName, 18237) { ok, statusCode ->
+                                    if (activeUrl != currentBaseUrl) return@sendHeartbeatByUrl
+                                    if (statusCode == 403) {
+                                        handleAuthErrorState(2, "PIN 码已变更或不匹配，请重新输入")
+                                    } else if (statusCode == 429) {
+                                        handleAuthErrorState(3, "尝试次数过多已锁定，请 5 分钟后重试")
+                                    } else if (!ok) {
+                                        DebugLogger.log("NET_CALLBACK", "网络切换后原通道探活失败 ($activeUrl)，无缝切通道重连")
+                                        resetChannelAndReconnect("网络切换自动重连", preferRemoteImmediately = !isOnWifiOrEthernet())
+                                    } else if (isOnWifiOrEthernet() && currentChannelMode == "REMOTE") {
+                                        if (::lanDiscovery.isInitialized) {
+                                            lanDiscovery.requestImmediateScan(lastSavedPcIp)
                                         }
-                                        if (currentPcIp.isNotEmpty()) {
-                                            lastSavedPcIp = currentPcIp
-                                        }
-                                        connectionState = 0
-                                        lanDiscovery.isConnected = false
-                                        currentPcIp = ""
-                                        currentPcName = "未连接"
-                                        triggerFastReconnect("Wi-Fi 切换重连")
                                     }
                                 }
-                            } else {
-                                triggerFastReconnect("Wi-Fi 连回")
+                            } else if (connectionState == 0 && pinCode.isNotEmpty()) {
+                                triggerFastReconnect("默认网络恢复", preferRemoteImmediately = !isOnWifiOrEthernet())
                             }
                         }
                     }
                     checkAndReconnect.run()
-                    mainHandler.postDelayed(checkAndReconnect, 600L)
-                    mainHandler.postDelayed(checkAndReconnect, 1800L)
+                    mainHandler.postDelayed(checkAndReconnect, 900L)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    val hasCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    if (hasCell && !hasWifi && connectionState == 1 && currentChannelMode == "LAN" && remoteUrl.isNotEmpty()) {
+                        DebugLogger.log("NET_CALLBACK", "检测到已切蜂窝流量，从局域网平滑切换至公网通道")
+                        resetChannelAndReconnect("切蜂窝流量秒切公网", preferRemoteImmediately = true)
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    DebugLogger.log("NET_CALLBACK", "局域网网络已断开 (onLost): $network")
-                    workerExecutor.execute {
-                        connectTokenCounter.incrementAndGet()
-                        if (::sseClient.isInitialized) {
-                            sseClient.disconnect(notifyChange = false)
+                    DebugLogger.log("NET_CALLBACK", "原网络已断开 (onLost): $network，350ms 后检测备选网络")
+                    mainHandler.postDelayed({
+                        workerExecutor.execute {
+                            // 绝不因网络波动抹除 403/429 鉴权拒绝态，防止错误 PIN 重新撞库
+                            if (connectionState == 2 || connectionState == 3) {
+                                DebugLogger.log("NET_CALLBACK", "处于鉴权拒绝/限流态 (state=$connectionState)，忽略 onLost 状态复位")
+                                return@execute
+                            }
+                            val stillOnline = hasActiveInternet()
+                            if (stillOnline) {
+                                DebugLogger.log("NET_CALLBACK", "系统已切至其他可用网络（如 4G/5G），保留公网链路并立即重连")
+                                if (currentChannelMode == "LAN" || connectionState != 1) {
+                                    resetChannelAndReconnect("网络无缝接管", preferRemoteImmediately = !isOnWifiOrEthernet())
+                                }
+                            } else {
+                                DebugLogger.log("NET_CALLBACK", "当前无任何可用网络，暂挂 SSE 等待恢复")
+                                connectTokenCounter.incrementAndGet()
+                                pendingBaseUrl = ""
+                                if (::sseClient.isInitialized) {
+                                    sseClient.disconnect(notifyChange = false)
+                                }
+                                if (currentPcIp.isNotEmpty() && currentChannelMode == "LAN") {
+                                    lastSavedPcIp = currentPcIp
+                                }
+                                connectionState = 0
+                                if (::lanDiscovery.isInitialized) {
+                                    lanDiscovery.isConnected = false
+                                }
+                                currentBaseUrl = ""
+                                currentChannelMode = ""
+                                currentPcIp = ""
+                                mainHandler.post {
+                                    updateNotification("网络已断开，恢复 Wi-Fi 或流量后自动重连")
+                                }
+                            }
                         }
-                        if (currentPcIp.isNotEmpty()) {
-                            lastSavedPcIp = currentPcIp
-                        }
-                        connectionState = 0
-                        if (::lanDiscovery.isInitialized) {
-                            lanDiscovery.isConnected = false
-                        }
-                        currentPcIp = ""
-                        currentPcName = "未连接"
-                        mainHandler.post {
-                            updateNotification("Wi-Fi 已断开，回到局域网将自动重连")
-                        }
-                    }
+                    }, 350L)
                 }
             }
-            cm.registerNetworkCallback(request, callback)
+            cm.registerDefaultNetworkCallback(callback)
             networkCallback = callback
-            DebugLogger.log("NET_CALLBACK", "已注册 ConnectivityManager.NetworkCallback 实时监听局域网变更")
+            DebugLogger.log("NET_CALLBACK", "已注册 DefaultNetworkCallback 全网络监听（Wi-Fi + 4G/5G 流量）")
         } catch (e: Exception) {
             DebugLogger.log("NET_CALLBACK", "注册 NetworkCallback 失败: ${e.message}")
         }
@@ -340,9 +498,9 @@ class SyncForegroundService : Service() {
                         if (action == "com.crossclip.app.WAKEUP") {
                             DebugLogger.log("WAKEUP_PULSE", "收到 Shell (UID 2000) 守护心跳唤醒脉冲")
                             onLocalClipboardChanged()
-                            if (connectionState == 1 && currentPcIp.isNotEmpty() && pinCode.isNotEmpty()) {
-                                HttpUploader.sendHeartbeat(currentPcIp, currentHttpPort, pinCode, deviceId, deviceName, 18237)
-                            } else if (connectionState != 1 && pinCode.isNotEmpty()) {
+                            if (connectionState == 1 && currentBaseUrl.isNotEmpty() && pinCode.isNotEmpty()) {
+                                HttpUploader.sendHeartbeatByUrl(currentBaseUrl, pinCode, deviceId, deviceName, 18237)
+                            } else if (connectionState != 1 && connectionState != 2 && connectionState != 3 && pinCode.isNotEmpty()) {
                                 triggerFastReconnect("Shell 守护脉冲唤醒")
                             }
                             return@execute
@@ -358,13 +516,19 @@ class SyncForegroundService : Service() {
                         if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
                             ShizukuClipboardManager.resumePollingForScreenOn()
                             onLocalClipboardChanged()
-                            if (connectionState == 1 && currentPcIp.isNotEmpty() && pinCode.isNotEmpty()) {
-                                HttpUploader.sendHeartbeat(currentPcIp, currentHttpPort, pinCode, deviceId, deviceName, 18237) { ok ->
-                                    if (!ok) {
-                                        triggerFastReconnect("亮屏探活失败")
+                            if (connectionState == 1 && currentBaseUrl.isNotEmpty() && pinCode.isNotEmpty()) {
+                                val activeUrl = currentBaseUrl
+                                HttpUploader.sendHeartbeatByUrl(activeUrl, pinCode, deviceId, deviceName, 18237) { ok, statusCode ->
+                                    if (activeUrl != currentBaseUrl) return@sendHeartbeatByUrl
+                                    if (statusCode == 403) {
+                                        handleAuthErrorState(2, "PIN 码已变更或不匹配，请重新输入")
+                                    } else if (statusCode == 429) {
+                                        handleAuthErrorState(3, "尝试次数过多已锁定，请 5 分钟后重试")
+                                    } else if (!ok) {
+                                        resetChannelAndReconnect("亮屏探活失败", preferRemoteImmediately = !isOnWifiOrEthernet() || currentChannelMode == "LAN")
                                     }
                                 }
-                            } else {
+                            } else if (connectionState == 0 && pinCode.isNotEmpty()) {
                                 triggerFastReconnect("手机亮屏/解锁")
                             }
                         }
@@ -412,15 +576,33 @@ class SyncForegroundService : Service() {
         currentTargetDeviceId = sp.getString("last_device_id", "") ?: ""
         lastSavedPcIp = sp.getString("last_pc_ip", "") ?: ""
         currentHttpPort = sp.getInt("last_http_port", 18236)
+        remoteUrl = if (sp.contains("remote_url")) {
+            val saved = sp.getString("remote_url", "") ?: ""
+            if (saved.isBlank()) "" else HttpUploader.normalizeBaseUrl(saved)
+        } else {
+            sp.edit().putString("remote_url", DEFAULT_REMOTE_URL).apply()
+            DEFAULT_REMOTE_URL
+        }
         val devPin = if (currentTargetDeviceId.isNotEmpty()) {
             sp.getString("pin_code_$currentTargetDeviceId", "") ?: ""
         } else ""
         pinCode = if (devPin.isNotEmpty()) devPin else (sp.getString("pin_code", "") ?: "")
         if (connectionState != 1) {
             currentPcIp = ""
+            currentBaseUrl = ""
+            currentChannelMode = ""
             currentPcName = "未连接"
         }
-        DebugLogger.log("SVC_CONFIG", "加载配置: targetId=$currentTargetDeviceId, hintIp=$lastSavedPcIp, port=$currentHttpPort, pin.len=${pinCode.length}, autoSync=$autoSync")
+        DebugLogger.log("SVC_CONFIG", "加载配置: targetId=$currentTargetDeviceId, hintIp=$lastSavedPcIp, remoteUrl=$remoteUrl, port=$currentHttpPort, pin.len=${pinCode.length}, autoSync=$autoSync")
+    }
+
+    fun saveRemoteUrl(rawUrl: String): String {
+        val normalized = if (rawUrl.isBlank()) "" else HttpUploader.normalizeBaseUrl(rawUrl)
+        remoteUrl = normalized
+        val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
+        sp.edit().putString("remote_url", normalized).apply()
+        DebugLogger.log("SVC_CONFIG", "已更新公网穿透地址: $normalized")
+        return normalized
     }
 
     private fun initNetwork() {
@@ -442,31 +624,39 @@ class SyncForegroundService : Service() {
                 }
             },
             onConnectionChanged = { connected ->
-                DebugLogger.log("SVC_NET", "SSE 连接状态变更: connected=$connected")
+                DebugLogger.log("SVC_NET", "SSE 连接状态变更: connected=$connected, mode=$currentChannelMode, url=$currentBaseUrl")
                 if (connected) {
+                    consecutiveHeartbeatFailures.set(0)
                     connectionState = 1
-                    lanDiscovery.isConnected = true
+                    if (::lanDiscovery.isInitialized) {
+                        lanDiscovery.isConnected = true
+                    }
                 } else {
+                    val wasLan = currentChannelMode == "LAN"
                     if (connectionState == 1) {
                         connectionState = 0
                     }
-                    lanDiscovery.isConnected = false
-                    if (pinCode.isNotEmpty()) {
-                        triggerFastReconnect("SSE 断开自愈")
+                    if (::lanDiscovery.isInitialized) {
+                        lanDiscovery.isConnected = false
+                    }
+                    if (pinCode.isNotEmpty() && connectionState != 2 && connectionState != 3 && wasLan && remoteUrl.isNotEmpty()) {
+                        // 局域网 SSE 断流时立即切换到公网通道；若当前本就在公网通道，则交由 SseClient 自身退避重连，避免双层竞争
+                        resetChannelAndReconnect("局域网 SSE 断开切公网", preferRemoteImmediately = true)
                     }
                 }
                 mainHandler.post {
-                    val statusText = if (connected) "已连接电脑 (${currentPcName})" else "搜索电脑中..."
+                    val modeTag = if (currentChannelMode == "REMOTE") "公网通道" else "局域网"
+                    val statusText = if (connected) "已连接 ($modeTag · ${currentPcName})" else "正在自动重连电脑..."
                     updateNotification(statusText)
                 }
             },
             onAuthRejected = {
                 DebugLogger.log("SVC_NET", "SSE 鉴权被拒绝 (403)，停止盲目重连并提示核对 PIN 码")
-                connectionState = 2
-                lanDiscovery.isConnected = false
-                mainHandler.post {
-                    updateNotification("PIN 码已变更或不匹配，请重新输入")
-                }
+                handleAuthErrorState(2, "PIN 码已变更或不匹配，请重新输入")
+            },
+            onRateLimited = {
+                DebugLogger.log("SVC_NET", "SSE 触发防爆破限流锁定 (429)")
+                handleAuthErrorState(3, "尝试次数过多已锁定，请 5 分钟后重试")
             }
         )
 
@@ -479,8 +669,8 @@ class SyncForegroundService : Service() {
             },
             onDeviceLost = { name ->
                 DebugLogger.log("DISCOVERY", "mDNS 设备丢失: name=$name")
-                if (currentPcName == name) {
-                    connectionState = 0
+                if (currentPcName == name && currentChannelMode == "LAN") {
+                    DebugLogger.log("DISCOVERY", "mDNS 报告局域网设备丢失，交由心跳/SSE 自检判定")
                 }
             }
         )
@@ -492,6 +682,11 @@ class SyncForegroundService : Service() {
             onDeviceDiscovered(devId, name, ip, httpPort)
         }
         lanDiscovery.startDiscovery(deviceId, deviceName, lastSavedPcIp)
+
+        // 3. 启动即按当前网络触发双通道快速连接（含纯 4G/5G 流量秒连公网通道）
+        if (pinCode.isNotEmpty()) {
+            triggerFastReconnect("服务初始化", preferRemoteImmediately = !isOnWifiOrEthernet())
+        }
     }
 
     fun getDiscoveredDeviceList(): List<DiscoveredDevice> {
@@ -525,15 +720,21 @@ class SyncForegroundService : Service() {
     }
 
     /**
-     * 用户主动点击重新扫描时，强制切断旧连接并清空全部探测缓存
+     * 用户主动点击重新扫描时，强制切断旧连接并清空探测缓存，并按当前网络触发双通道重连
      */
     fun triggerRescan() {
-        DebugLogger.log("DISCOVERY", "用户主动触发局域网重新扫描，切断旧连接并清空全部缓存")
+        DebugLogger.log("DISCOVERY", "用户主动触发重新扫描，切断旧连接并清空缓存")
         connectTokenCounter.incrementAndGet()
-        sseClient.disconnect()
+        consecutiveHeartbeatFailures.set(0)
+        pendingBaseUrl = ""
+        sseClient.disconnect(notifyChange = false)
         connectionState = 0
-        lanDiscovery.isConnected = false
+        if (::lanDiscovery.isInitialized) {
+            lanDiscovery.isConnected = false
+        }
         currentPcIp = ""
+        currentBaseUrl = ""
+        currentChannelMode = ""
         currentPcName = "未连接"
         discoveredDevices.clear()
         try {
@@ -542,6 +743,9 @@ class SyncForegroundService : Service() {
         } catch (_: Exception) {}
         nsdHelper.startDiscovery()
         lanDiscovery.startDiscovery(deviceId, deviceName, lastSavedPcIp)
+        if (pinCode.isNotEmpty()) {
+            triggerFastReconnect("手动重新扫描", preferRemoteImmediately = !isOnWifiOrEthernet())
+        }
     }
 
     /**
@@ -550,11 +754,17 @@ class SyncForegroundService : Service() {
     fun clearSavedHistory() {
         DebugLogger.log("SVC_ACTION", "清除保存的历史配置与当前连接")
         connectTokenCounter.incrementAndGet()
-        sseClient.disconnect()
+        consecutiveHeartbeatFailures.set(0)
+        pendingBaseUrl = ""
+        sseClient.disconnect(notifyChange = false)
         connectionState = 0
-        lanDiscovery.isConnected = false
+        if (::lanDiscovery.isInitialized) {
+            lanDiscovery.isConnected = false
+        }
         currentTargetDeviceId = ""
         currentPcIp = ""
+        currentBaseUrl = ""
+        currentChannelMode = ""
         lastSavedPcIp = ""
         currentPcName = "未连接"
         pinCode = ""
@@ -566,7 +776,7 @@ class SyncForegroundService : Service() {
             .remove("last_device_id")
             .remove("pin_code")
             .apply()
-        updateNotification("已清除历史配置，重新搜索局域网电脑...")
+        updateNotification("已清除历史配置，请重新配对")
         triggerRescan()
     }
 
@@ -584,7 +794,6 @@ class SyncForegroundService : Service() {
         val finalDevId: String
         if (foundKey != null) {
             val oldItem = discoveredDevices.remove(foundKey)
-            // 优先保留非虚拟 IP 的硬件指纹
             finalDevId = if (!devId.startsWith("pc_")) devId else (oldItem?.deviceId ?: devId)
             val finalName = if (name.isNotEmpty() && name != "Windows 电脑") name else (oldItem?.name ?: name)
             discoveredDevices[finalDevId] = DiscoveredDevice(finalDevId, finalName, ip, httpPort, now)
@@ -593,25 +802,40 @@ class SyncForegroundService : Service() {
             discoveredDevices[devId] = DiscoveredDevice(devId, name, ip, httpPort, now)
         }
 
-        // 1. 若当前已成功连接，检测是否发生动态 IP 漂移
+        val lanBaseUrl = HttpUploader.normalizeBaseUrl(ip, httpPort)
+
+        // 1. 若当前已连接：支持局域网动态 IP 漂移热重连，以及从公网通道静默升级为局域网直连
         if (connectionState == 1) {
-            if (finalDevId == currentTargetDeviceId && ip != currentPcIp) {
-                DebugLogger.log("DISCOVERY", "已连接电脑 IP 动态漂移: $currentPcIp -> $ip，触发静默热重连")
+            val isSameTarget = currentTargetDeviceId.isEmpty() || finalDevId == currentTargetDeviceId
+            val shouldHotSwitch = isSameTarget && (
+                (currentChannelMode == "LAN" && ip != currentPcIp) ||
+                (currentChannelMode == "REMOTE" && isOnWifiOrEthernet())
+            )
+            if (shouldHotSwitch && pinCode.isNotEmpty()) {
+                DebugLogger.log("DISCOVERY", "尝试热切换至局域网直连 ($currentChannelMode -> LAN $lanBaseUrl)")
                 val token = connectTokenCounter.incrementAndGet()
-                HttpUploader.verifyPin(ip, httpPort, pinCode, deviceId, deviceName, 18237) { success, statusCode, devName, _ ->
-                    if (token != connectTokenCounter.get()) return@verifyPin
+                HttpUploader.verifyPinByUrl(lanBaseUrl, pinCode, deviceId, deviceName, 18237) { success, _, devName, retDevId, retRemote ->
+                    if (token != connectTokenCounter.get()) return@verifyPinByUrl
                     mainHandler.post {
                         if (token != connectTokenCounter.get()) return@post
                         if (success) {
+                            consecutiveHeartbeatFailures.set(0)
                             currentPcIp = ip
                             lastSavedPcIp = ip
                             currentHttpPort = httpPort
+                            currentBaseUrl = lanBaseUrl
+                            currentChannelMode = "LAN"
                             currentPcName = devName ?: name
+                            if (!retDevId.isNullOrEmpty()) {
+                                currentTargetDeviceId = retDevId
+                            }
+                            if (!retRemote.isNullOrEmpty() && remoteUrl.isEmpty()) {
+                                saveRemoteUrl(retRemote)
+                            }
                             val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
                             sp.edit().putString("last_pc_ip", ip).apply()
-                            val sseUrl = "http://$ip:$httpPort/events"
-                            sseClient.connect(sseUrl, pinCode, deviceId, deviceName)
-                            updateNotification("已连接电脑 ($currentPcName)")
+                            sseClient.connect("$lanBaseUrl/events", pinCode, deviceId, deviceName)
+                            updateNotification("已连接 (局域网 · $currentPcName)")
                         }
                     }
                 }
@@ -619,59 +843,16 @@ class SyncForegroundService : Service() {
             return
         }
 
-        // 2. 若未连接，检查是否为记忆中的目标电脑，若是则自动触发后台静默握手
-        var shouldTriggerConnect = false
+        // 2. 若未连接（且非 403/429 鉴权拒绝），检查是否为记忆中的目标电脑，若是则自动触发静默握手
+        if (connectionState == 2 || connectionState == 3) return
         val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
         val devPin = sp.getString("pin_code_$finalDevId", "") ?: ""
         val candidatePin = if (devPin.isNotEmpty()) devPin else pinCode
 
         val isTargetCandidate = (currentTargetDeviceId.isEmpty() || currentTargetDeviceId == finalDevId || lastSavedPcIp == ip)
         if (isTargetCandidate && candidatePin.isNotEmpty()) {
-            if (connectionState == 0 || (connectionState == -1 && ip != currentPcIp)) {
-                shouldTriggerConnect = true
-            }
-        }
-
-        if (shouldTriggerConnect) {
-            val token = connectTokenCounter.incrementAndGet()
-            connectionState = -1 // 标记正在后台验证，绝不提前污染 currentPcIp
-            DebugLogger.log("DISCOVERY", "目标电脑在线 ($name, $ip, token=$token)，自动执行挑战握手")
-            HttpUploader.verifyPin(ip, httpPort, candidatePin, deviceId, deviceName, 18237) { success, statusCode, devName, retDevId ->
-                if (token != connectTokenCounter.get()) {
-                    DebugLogger.log("SVC_NET", "丢弃过期握手回调 (token: $token)")
-                    return@verifyPin
-                }
-                mainHandler.post {
-                    if (token != connectTokenCounter.get()) return@post
-                    if (success) {
-                        // 握手真正通过！原子转正为已连接，更新通信变量
-                        connectionState = 1
-                        lanDiscovery.isConnected = true
-                        val boundId = retDevId ?: finalDevId
-                        currentTargetDeviceId = boundId
-                        currentPcIp = ip
-                        lastSavedPcIp = ip
-                        currentHttpPort = httpPort
-                        currentPcName = devName ?: name
-                        pinCode = candidatePin
-
-                        val editor = sp.edit()
-                            .putString("last_device_id", boundId)
-                            .putString("last_pc_ip", ip)
-                            .putInt("last_http_port", httpPort)
-                            .putString("pin_code_$boundId", candidatePin)
-                        editor.apply()
-
-                        updateNotification("已连接电脑 ($currentPcName)")
-                        val sseUrl = "http://$ip:$httpPort/events"
-                        sseClient.connect(sseUrl, candidatePin, deviceId, deviceName)
-                    } else if (statusCode == 403) {
-                        connectionState = 2
-                        updateNotification("PIN 码不匹配，请核对电脑 PIN 码")
-                    } else {
-                        connectionState = 0
-                    }
-                }
+            if (connectionState == 0 || (connectionState == -1 && lanBaseUrl != pendingBaseUrl && pendingBaseUrl != remoteUrl)) {
+                connectToEndpointInternal(lanBaseUrl, candidatePin, isAuto = true, hintDevId = finalDevId, hintDevName = name, callback = null)
             }
         }
     }
@@ -682,9 +863,14 @@ class SyncForegroundService : Service() {
 
         // 优雅切断旧连接通道，废弃旧事务
         connectTokenCounter.incrementAndGet()
-        sseClient.disconnect()
+        pendingBaseUrl = ""
+        sseClient.disconnect(notifyChange = false)
         connectionState = 0
-        lanDiscovery.isConnected = false
+        if (::lanDiscovery.isInitialized) {
+            lanDiscovery.isConnected = false
+        }
+        currentBaseUrl = ""
+        currentChannelMode = ""
 
         currentTargetDeviceId = device.deviceId
         currentPcIp = device.ip
@@ -710,10 +896,51 @@ class SyncForegroundService : Service() {
     fun disconnectCurrentPc() {
         DebugLogger.log("SVC_ACTION", "手动断开与电脑连接")
         connectTokenCounter.incrementAndGet()
-        sseClient.disconnect()
+        consecutiveHeartbeatFailures.set(0)
+        pendingBaseUrl = ""
+        sseClient.disconnect(notifyChange = false)
         connectionState = 0
-        lanDiscovery.isConnected = false
+        if (::lanDiscovery.isInitialized) {
+            lanDiscovery.isConnected = false
+        }
+        currentBaseUrl = ""
+        currentChannelMode = ""
         updateNotification("已断开连接")
+    }
+
+    /**
+     * 统一连接入口：支持局域网 IP（自动补全 http://ip:18236）或公网穿透地址（如 https://clip.example.com）
+     */
+    fun connectWithEndpoint(
+        endpointInput: String,
+        pin: String,
+        httpPort: Int = currentHttpPort,
+        callback: (success: Boolean, statusCode: Int, name: String?) -> Unit
+    ) {
+        val baseUrl = HttpUploader.normalizeBaseUrl(endpointInput, httpPort)
+        if (baseUrl.isEmpty()) {
+            callback(false, -1, null)
+            return
+        }
+        val isRemote = HttpUploader.isRemoteBaseUrl(baseUrl)
+        pinCode = pin
+        val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
+        val editor = sp.edit().putString("pin_code", pin)
+        if (isRemote) {
+            remoteUrl = baseUrl
+            editor.putString("remote_url", baseUrl)
+        } else {
+            val host = HttpUploader.displayHost(baseUrl).substringBefore(":")
+            lastSavedPcIp = host
+            currentHttpPort = httpPort
+            editor.putString("last_pc_ip", host).putInt("last_http_port", httpPort)
+        }
+        if (currentTargetDeviceId.isNotEmpty()) {
+            editor.putString("pin_code_$currentTargetDeviceId", pin)
+        }
+        editor.apply()
+
+        connectToEndpointInternal(baseUrl, pin, isAuto = false, callback = callback)
     }
 
     fun connectWithPin(
@@ -722,55 +949,102 @@ class SyncForegroundService : Service() {
         httpPort: Int = currentHttpPort,
         callback: (success: Boolean, statusCode: Int, name: String?) -> Unit
     ) {
-        val token = connectTokenCounter.incrementAndGet()
-        currentPcIp = ip
-        lastSavedPcIp = ip
-        pinCode = pin
-        currentHttpPort = httpPort
-        connectionState = -1 // 验证中
-        DebugLogger.log("SVC_ACTION", "发起 PIN 码配对连接 (token=$token): $ip:$httpPort")
+        connectWithEndpoint(ip, pin, httpPort, callback)
+    }
 
-        val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
-        val editor = sp.edit()
-            .putString("last_pc_ip", ip)
-            .putString("pin_code", pin)
-            .putInt("last_http_port", httpPort)
-        if (currentTargetDeviceId.isNotEmpty()) {
-            editor.putString("pin_code_$currentTargetDeviceId", pin)
+    private fun connectToEndpointInternal(
+        baseUrl: String,
+        pin: String,
+        isAuto: Boolean,
+        hintDevId: String = "",
+        hintDevName: String = "",
+        callback: ((success: Boolean, statusCode: Int, name: String?) -> Unit)?
+    ) {
+        val normalized = HttpUploader.normalizeBaseUrl(baseUrl, currentHttpPort)
+        if (normalized.isEmpty() || pin.isBlank()) {
+            callback?.invoke(false, -1, null)
+            return
         }
-        editor.apply()
+        val isRemote = HttpUploader.isRemoteBaseUrl(normalized)
+        if (isAuto && connectionState == -1 && pendingBaseUrl == normalized) {
+            return
+        }
+        val token = connectTokenCounter.incrementAndGet()
+        pendingBaseUrl = normalized
+        if (::sseClient.isInitialized) {
+            sseClient.disconnect(notifyChange = false)
+        }
+        connectionState = -1
+        DebugLogger.log("SVC_ACTION", "发起密文挑战握手 (token=$token, auto=$isAuto, remote=$isRemote): $normalized")
 
-        HttpUploader.verifyPin(ip, httpPort, pin, deviceId, deviceName, 18237) { success, statusCode, devName, retDevId ->
+        HttpUploader.verifyPinByUrl(normalized, pin, deviceId, deviceName, 18237) { success, statusCode, devName, retDevId, retRemote ->
             if (token != connectTokenCounter.get()) {
-                DebugLogger.log("SVC_NET", "丢弃过期的 connectWithPin 回调 (token: $token)")
-                return@verifyPin
+                DebugLogger.log("SVC_NET", "丢弃过期握手回调 (token: $token)")
+                return@verifyPinByUrl
             }
             mainHandler.post {
                 if (token != connectTokenCounter.get()) return@post
+                pendingBaseUrl = ""
                 if (success) {
+                    consecutiveHeartbeatFailures.set(0)
                     connectionState = 1
-                    lanDiscovery.isConnected = true
-                    currentPcName = devName ?: "Windows 电脑"
-                    if (!retDevId.isNullOrEmpty()) {
-                        currentTargetDeviceId = retDevId
-                        val prefs = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
-                        prefs.edit()
-                            .putString("last_device_id", retDevId)
-                            .putString("pin_code_$retDevId", pin)
-                            .apply()
+                    if (::lanDiscovery.isInitialized) {
+                        lanDiscovery.isConnected = true
                     }
-                    updateNotification("已连接电脑 ($currentPcName)")
-                    val sseUrl = "http://$ip:$httpPort/events"
-                    sseClient.connect(sseUrl, pin, deviceId, deviceName)
-                    callback(true, 200, currentPcName)
+                    currentBaseUrl = normalized
+                    currentChannelMode = if (isRemote) "REMOTE" else "LAN"
+                    currentPcName = devName ?: hintDevName.ifEmpty { "Windows 电脑" }
+                    pinCode = pin
+
+                    val sp = getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
+                    val editor = sp.edit().putString("pin_code", pin)
+                    val boundId = retDevId?.ifEmpty { null } ?: hintDevId.ifEmpty { null } ?: currentTargetDeviceId.ifEmpty { null }
+                    if (!boundId.isNullOrEmpty()) {
+                        currentTargetDeviceId = boundId
+                        editor.putString("last_device_id", boundId)
+                        editor.putString("pin_code_$boundId", pin)
+                    }
+                    if (isRemote) {
+                        currentPcIp = HttpUploader.displayHost(normalized)
+                        remoteUrl = normalized
+                        editor.putString("remote_url", normalized)
+                    } else {
+                        val hostOnly = HttpUploader.displayHost(normalized).substringBefore(":")
+                        currentPcIp = hostOnly
+                        lastSavedPcIp = hostOnly
+                        editor.putString("last_pc_ip", hostOnly)
+                        editor.putInt("last_http_port", currentHttpPort)
+                        if (!retRemote.isNullOrEmpty() && remoteUrl.isEmpty()) {
+                            val normRemote = HttpUploader.normalizeBaseUrl(retRemote)
+                            remoteUrl = normRemote
+                            editor.putString("remote_url", normRemote)
+                        }
+                    }
+                    editor.apply()
+
+                    val modeTag = if (isRemote) "公网通道" else "局域网"
+                    updateNotification("已连接 ($modeTag · $currentPcName)")
+                    sseClient.connect("$normalized/events", pin, deviceId, deviceName)
+                    callback?.invoke(true, 200, currentPcName)
                 } else if (statusCode == 403) {
                     connectionState = 2
-                    updateNotification("PIN 码错误")
-                    callback(false, 403, null)
+                    updateNotification("PIN 码不匹配，请核对电脑 6 位 PIN 码")
+                    callback?.invoke(false, 403, null)
+                } else if (statusCode == 429) {
+                    connectionState = 3
+                    updateNotification("尝试次数过多已锁定，请 5 分钟后重试")
+                    callback?.invoke(false, 429, null)
                 } else {
                     connectionState = 0
-                    updateNotification("无法连接到电脑")
-                    callback(false, statusCode, null)
+                    if (!isAuto) {
+                        // 手动连接局域网 IP 失败时，若配置了公网地址且当前目标不是公网地址，不弹报错前先留给回调提示
+                        updateNotification("无法连接到目标地址")
+                    } else if (!isRemote && remoteUrl.isNotEmpty()) {
+                        // 自动连接局域网失败时，立刻无缝回退到公网穿透通道
+                        DebugLogger.log("SVC_NET", "自动连接局域网失败 ($normalized)，立即回退公网通道: $remoteUrl")
+                        connectToEndpointInternal(remoteUrl, pin, isAuto = true, callback = null)
+                    }
+                    callback?.invoke(false, statusCode, null)
                 }
             }
         }
@@ -811,7 +1085,7 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private fun onLocalClipboardTextDetected(text: String, readSource: String, isRetry: Boolean = false) {
+    private fun onLocalClipboardTextDetected(text: String, readSource: String, retryAttempt: Int = 0) {
         if (!autoSync || selfTestWriteInProgress || text.isEmpty()) return
         val hash = CryptoUtil.computeHash(text)
         synchronized(recentHashes) {
@@ -835,14 +1109,15 @@ class SyncForegroundService : Service() {
                 }
             }
             if (!success) {
-                DebugLogger.log("SVC_SEND", "自动同步未送达 (hash=$hash, isRetry=$isRetry)，不锁定 recentHashes 并触发快速重连")
-                if (pinCode.isNotEmpty()) {
-                    triggerFastReconnect("自动同步未送达自愈")
+                DebugLogger.log("SVC_SEND", "自动同步未送达 (hash=$hash, retry=$retryAttempt)，复位当前通道并安排退避补发")
+                if (pinCode.isNotEmpty() && connectionState != 2 && connectionState != 3) {
+                    resetChannelAndReconnect("自动同步未送达自愈", preferRemoteImmediately = remoteUrl.isNotEmpty())
                 }
-                if (!isRetry) {
+                if (retryAttempt < 2) {
+                    val delayMs = if (retryAttempt == 0) 800L else 2200L
                     mainHandler.postDelayed({
-                        onLocalClipboardTextDetected(text, "$readSource-Retry", isRetry = true)
-                    }, 700L)
+                        onLocalClipboardTextDetected(text, "$readSource-Retry${retryAttempt + 1}", retryAttempt = retryAttempt + 1)
+                    }, delayMs)
                 }
             }
         }
@@ -850,15 +1125,32 @@ class SyncForegroundService : Service() {
 
     private fun doBroadcastText(text: String, onComplete: ((Boolean) -> Unit)? = null) {
         acquireTransientWakeLock(3000L)
-        if (currentPcIp.isNotEmpty() && pinCode.isNotEmpty()) {
-            DebugLogger.log("SVC_SEND", "触发自动同步到 PC ($currentPcIp:$currentHttpPort)")
-            HttpUploader.sendClipboard(currentPcIp, currentHttpPort, text, deviceId, pinCode) { success ->
+        if (pinCode.isEmpty() || connectionState == 2 || connectionState == 3) {
+            DebugLogger.log("SVC_SEND", "未配置 PIN 或处于鉴权拒绝态，跳过自动同步")
+            onComplete?.invoke(false)
+            return
+        }
+        val primaryUrl = currentBaseUrl.ifEmpty { remoteUrl }
+        if (primaryUrl.isEmpty()) {
+            DebugLogger.log("SVC_SEND", "当前无可用局域网或公网通道，跳过自动同步")
+            onComplete?.invoke(false)
+            return
+        }
+        DebugLogger.log("SVC_SEND", "触发自动同步到 PC ($primaryUrl)")
+        HttpUploader.sendClipboardByUrl(primaryUrl, text, deviceId, pinCode) { success ->
+            if (!success && !HttpUploader.isRemoteBaseUrl(primaryUrl) && remoteUrl.isNotEmpty()) {
+                DebugLogger.log("SVC_SEND", "局域网发送失败，立即通过公网穿透通道应急补发 ($remoteUrl)")
+                HttpUploader.sendClipboardByUrl(remoteUrl, text, deviceId, pinCode) { fallbackOk ->
+                    DebugLogger.log("SVC_SEND", "公网应急补发结果: $fallbackOk")
+                    if (fallbackOk && currentChannelMode == "LAN") {
+                        resetChannelAndReconnect("局域网失效自动切公网", preferRemoteImmediately = true)
+                    }
+                    onComplete?.invoke(fallbackOk)
+                }
+            } else {
                 DebugLogger.log("SVC_SEND", "自动同步结果: $success")
                 onComplete?.invoke(success)
             }
-        } else {
-            DebugLogger.log("SVC_SEND", "尚未连接电脑，跳过自动同步")
-            onComplete?.invoke(false)
         }
     }
 
@@ -905,21 +1197,36 @@ class SyncForegroundService : Service() {
                 recentHashes.add(hash)
                 if (recentHashes.size > 50) recentHashes.removeFirst()
             }
-            if (currentPcIp.isEmpty() || pinCode.isEmpty()) {
+            val targetUrl = currentBaseUrl.ifEmpty { remoteUrl }
+            if (targetUrl.isEmpty() || pinCode.isEmpty()) {
                 Toast.makeText(applicationContext, "尚未连接电脑，请输入电脑显示的 6 位 PIN 码", Toast.LENGTH_SHORT).show()
                 callback?.invoke(false)
                 return
             }
 
-            DebugLogger.log("SVC_MANUAL", "手动发送剪贴板 (长度 ${text.length})")
-            HttpUploader.sendClipboard(currentPcIp, currentHttpPort, text, deviceId, pinCode) { success ->
-                mainHandler.post {
-                    if (success) {
-                        Toast.makeText(applicationContext, "已发送至电脑", Toast.LENGTH_SHORT).show()
-                        callback?.invoke(true)
-                    } else {
-                        Toast.makeText(applicationContext, "发送失败，请确认电脑端已启动且 PIN 码正确", Toast.LENGTH_SHORT).show()
-                        callback?.invoke(false)
+            DebugLogger.log("SVC_MANUAL", "手动发送剪贴板 (长度 ${text.length}) -> $targetUrl")
+            HttpUploader.sendClipboardByUrl(targetUrl, text, deviceId, pinCode) { success ->
+                if (!success && !HttpUploader.isRemoteBaseUrl(targetUrl) && remoteUrl.isNotEmpty()) {
+                    HttpUploader.sendClipboardByUrl(remoteUrl, text, deviceId, pinCode) { fallbackOk ->
+                        mainHandler.post {
+                            if (fallbackOk) {
+                                Toast.makeText(applicationContext, "已通过公网通道发送至电脑", Toast.LENGTH_SHORT).show()
+                                callback?.invoke(true)
+                            } else {
+                                Toast.makeText(applicationContext, "发送失败，请确认电脑端已启动且 PIN 码正确", Toast.LENGTH_SHORT).show()
+                                callback?.invoke(false)
+                            }
+                        }
+                    }
+                } else {
+                    mainHandler.post {
+                        if (success) {
+                            Toast.makeText(applicationContext, "已发送至电脑", Toast.LENGTH_SHORT).show()
+                            callback?.invoke(true)
+                        } else {
+                            Toast.makeText(applicationContext, "发送失败，请确认电脑端已启动且 PIN 码正确", Toast.LENGTH_SHORT).show()
+                            callback?.invoke(false)
+                        }
                     }
                 }
             }

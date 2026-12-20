@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::*;
@@ -34,6 +35,19 @@ const ID_TRAY_TOGGLE_AUTO: usize = 1005;
 const ID_TRAY_AUTO_START: usize = 1006;
 const ID_TRAY_SEND_MANUAL: usize = 1007;
 const ID_TRAY_QUIT: usize = 1008;
+const ID_TRAY_REMOTE_URL: usize = 1009;
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if ctrl_type == CTRL_SHUTDOWN_EVENT || ctrl_type == CTRL_LOGOFF_EVENT {
+        if let Ok(guard) = GLOBAL_STATE.try_lock() {
+            if let Some(ref state) = *guard {
+                state.broadcaster.disconnect_all();
+            }
+        }
+        std::process::exit(0);
+    }
+    0
+}
 
 static GLOBAL_STATE: Mutex<Option<AppState>> = Mutex::new(None);
 
@@ -44,6 +58,7 @@ pub struct AppState {
     pub device_id: String,
     pub http_port: u16,
     pub main_ip: String,
+    pub remote_url: Option<String>,
     pub auto_sync: Arc<AtomicBool>,
     pub broadcaster: server::Broadcaster,
     pub hwnd: isize,
@@ -335,8 +350,9 @@ unsafe extern "system" fn wnd_proc(
                     let current_pin = state.pin_code.read().unwrap().clone();
                     let is_auto = state.auto_sync.load(Ordering::SeqCst);
 
+                    let active_count = state.broadcaster.active_client_count();
                     let status_text: Vec<u16> =
-                        OsStr::new(&format!("🟢 状态: 运行中 (端口: {})", state.http_port))
+                        OsStr::new(&format!("🟢 状态: 运行中 (端口: {} · 已连 {} 台)", state.http_port, active_count))
                             .encode_wide()
                             .chain(Some(0))
                             .collect();
@@ -344,7 +360,15 @@ unsafe extern "system" fn wnd_proc(
                         .first()
                         .cloned()
                         .unwrap_or_else(|| state.main_ip.clone());
-                    let ip_text: Vec<u16> = OsStr::new(&format!("🌐 本机 IP: {}", live_ip))
+                    let ip_text: Vec<u16> = OsStr::new(&format!("🌐 局域网 IP: {}", live_ip))
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect();
+                    let remote_label = match state.remote_url {
+                        Some(ref u) => format!("☁️ 公网通道: {} (点击复制)", u),
+                        None => "☁️ 公网通道: 未配置".to_string(),
+                    };
+                    let remote_text: Vec<u16> = OsStr::new(&remote_label)
                         .encode_wide()
                         .chain(Some(0))
                         .collect();
@@ -392,6 +416,11 @@ unsafe extern "system" fn wnd_proc(
 
                     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_STATUS, status_text.as_ptr());
                     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_IP, ip_text.as_ptr());
+                    if state.remote_url.is_some() {
+                        AppendMenuW(hmenu, MF_STRING, ID_TRAY_REMOTE_URL, remote_text.as_ptr());
+                    } else {
+                        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_REMOTE_URL, remote_text.as_ptr());
+                    }
                     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
                     AppendMenuW(hmenu, MF_STRING, ID_TRAY_PIN, pin_text.as_ptr());
                     AppendMenuW(hmenu, MF_STRING, ID_TRAY_REGEN_PIN, regen_text.as_ptr());
@@ -424,6 +453,10 @@ unsafe extern "system" fn wnd_proc(
 
                     if cmd == ID_TRAY_PIN as i32 {
                         crate::clipboard::set_clipboard_text(&current_pin);
+                    } else if cmd == ID_TRAY_REMOTE_URL as i32 {
+                        if let Some(ref u) = state.remote_url {
+                            crate::clipboard::set_clipboard_text(u);
+                        }
                     } else if cmd == ID_TRAY_REGEN_PIN as i32 {
                         state.regen_pin();
                     } else if cmd == ID_TRAY_TOGGLE_AUTO as i32 {
@@ -447,10 +480,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ENDSESSION => {
             if wparam != 0 {
-                // 系统已确定关机或注销，立即断开连接并极速退出进程
-                let state_opt = GLOBAL_STATE.lock().unwrap().clone();
-                if let Some(state) = state_opt {
-                    state.broadcaster.disconnect_all();
+                // 系统已确定关机或注销，使用 try_lock 避免锁竞争阻塞关机
+                if let Ok(guard) = GLOBAL_STATE.try_lock() {
+                    if let Some(ref state) = *guard {
+                        state.broadcaster.disconnect_all();
+                    }
                 }
                 RemoveClipboardFormatListener(hwnd);
                 std::process::exit(0);
@@ -468,8 +502,16 @@ unsafe extern "system" fn wnd_proc(
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("CrossClip 崩溃: {:?}", info);
-        let _ = std::fs::write("crossclip_crash.log", msg);
+        let log_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("crossclip_crash.log")))
+            .unwrap_or_else(|| std::path::PathBuf::from("crossclip_crash.log"));
+        let _ = std::fs::write(log_path, msg);
     }));
+
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
 
     // 单实例互斥检查：通过系统命名互斥体彻底防止复数启动
     let mutex_name = to_wide("Local\\CrossClipSingleInstanceMutex");
@@ -516,6 +558,7 @@ fn main() {
         cfg.http_port,
         pin_for_http,
         cfg.device_name.clone(),
+        cfg.remote_url.clone(),
         broadcaster_for_server,
         on_received,
     );
@@ -578,6 +621,7 @@ fn main() {
             device_id: cfg.device_id.clone(),
             http_port: cfg.http_port,
             main_ip: main_ip.clone(),
+            remote_url: cfg.remote_url.clone(),
             auto_sync: auto_sync_arc,
             broadcaster,
             hwnd: hwnd as isize,
@@ -605,9 +649,10 @@ fn main() {
             LoadIconW(null_mut(), IDI_APPLICATION)
         };
 
+        let mode_str = if cfg.auto_sync { "自动互传" } else { "手动模式" };
         let tip: Vec<u16> = OsStr::new(&format!(
-            "CrossClip 互传 (自动互传)\nIP: {}:{}\nPIN 码: {}",
-            main_ip, cfg.http_port, initial_pin
+            "CrossClip 互传 ({})\nIP: {}:{}\nPIN 码: {}",
+            mode_str, main_ip, cfg.http_port, initial_pin
         ))
         .encode_wide()
         .chain(Some(0))

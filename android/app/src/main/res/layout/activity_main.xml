@@ -13,9 +13,9 @@
         android:paddingStart="16dp"
         android:paddingEnd="16dp"
         android:paddingTop="18dp"
-        android:paddingBottom="24dp">
+        android:paddingBottom="28dp">
 
-        <!-- 1. 一体化主控台：品牌、实时链路状态、电脑选择与动态配对栏 -->
+        <!-- 1. 主控台卡片：暖纸纯白底、细边框、墨黑主操作 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -36,7 +36,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="CrossClip"
-                    android:textSize="21sp"
+                    android:textSize="22sp"
                     android:textStyle="bold"
                     android:fontFamily="sans-serif-medium"
                     android:letterSpacing="-0.02"
@@ -47,13 +47,13 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
-                    android:text="v1.2.0"
+                    android:text="v1.4.0"
                     android:textSize="11sp"
                     android:fontFamily="monospace"
-                    android:textColor="@color/primary"
+                    android:textColor="@color/text_secondary"
                     android:background="@drawable/bg_badge_pill"
-                    android:paddingStart="8dp"
-                    android:paddingEnd="8dp"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
                     android:paddingTop="2dp"
                     android:paddingBottom="2dp" />
 
@@ -66,15 +66,15 @@
                     android:id="@+id/btn_refresh_scan"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="重新扫描"
+                    android:text="刷新重连"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium"
-                    android:textColor="@color/primary"
-                    android:background="?attr/selectableItemBackground"
-                    android:paddingStart="8dp"
-                    android:paddingEnd="4dp"
-                    android:paddingTop="4dp"
-                    android:paddingBottom="4dp" />
+                    android:textColor="@color/text_primary"
+                    android:background="@drawable/bg_badge_pill"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="5dp"
+                    android:paddingBottom="5dp" />
             </LinearLayout>
 
             <!-- 实时连接状态指示 -->
@@ -82,13 +82,13 @@
                 android:id="@+id/tv_status"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="正在搜索局域网内的电脑..."
+                android:layout_marginTop="12dp"
+                android:text="● 正在建立加密同步通道..."
                 android:textSize="14sp"
                 android:fontFamily="sans-serif-medium"
                 android:textColor="@color/text_secondary" />
 
-            <!-- 在线电脑探测与切换槽位 -->
+            <!-- 在线设备与通道状态槽位 -->
             <LinearLayout
                 android:id="@+id/ll_device_header"
                 android:layout_width="match_parent"
@@ -107,7 +107,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="正在扫描当前 Wi-Fi 子网..."
+                    android:text="双通道就绪：局域网优先，跨网/流量自动切公网"
                     android:textSize="12sp"
                     android:fontFamily="monospace"
                     android:textColor="@color/text_secondary" />
@@ -116,11 +116,11 @@
                     android:id="@+id/btn_switch_device"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="切换电脑"
+                    android:text="切换"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium"
-                    android:textColor="@color/primary"
-                    android:paddingStart="8dp"
+                    android:textColor="@color/text_primary"
+                    android:paddingStart="10dp"
                     android:paddingEnd="2dp"
                     android:visibility="gone" />
             </LinearLayout>
@@ -136,8 +136,8 @@
                 android:background="@drawable/bg_connected_banner"
                 android:paddingStart="12dp"
                 android:paddingEnd="10dp"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
+                android:paddingTop="9dp"
+                android:paddingBottom="9dp"
                 android:visibility="gone">
 
                 <TextView
@@ -145,24 +145,23 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="AES-256-GCM 加密通道已就绪，离开再回自动秒连"
+                    android:paddingEnd="8dp"
+                    android:text="AES-256-GCM 端到端加密已就绪，Wi-Fi 与流量无缝切换"
                     android:textSize="12sp"
                     android:textColor="@color/success_color" />
 
-                <Button
+                <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_disconnect_pc"
+                    style="@style/CrossClipButtonDanger"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:minHeight="34dp"
-                    android:minWidth="72dp"
-                    android:paddingStart="10dp"
-                    android:paddingEnd="10dp"
-                    android:text="断开连接"
-                    android:textSize="12sp"
-                    android:textAllCaps="false" />
+                    android:layout_height="32dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="断开"
+                    android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- 未连接态：6 位 PIN 码输入与配对操作行（已连接时自动收起） -->
+            <!-- 未连接态：6 位 PIN 码输入与墨黑主按钮 -->
             <LinearLayout
                 android:id="@+id/ll_pin_input_row"
                 android:layout_width="match_parent"
@@ -183,33 +182,34 @@
                     android:fontFamily="monospace"
                     android:textStyle="bold"
                     android:gravity="center"
-                    android:letterSpacing="0.12"
+                    android:letterSpacing="0.14"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_muted"
                     android:background="@drawable/bg_input_field"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp" />
 
-                <Button
+                <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_connect_pc"
+                    style="@style/CrossClipButtonPrimary"
                     android:layout_width="wrap_content"
                     android:layout_height="44dp"
                     android:layout_marginStart="10dp"
-                    android:minWidth="96dp"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="14dp"
+                    android:paddingStart="18dp"
+                    android:paddingEnd="18dp"
                     android:text="连接电脑"
-                    android:textAllCaps="false"
                     android:textSize="13sp" />
             </LinearLayout>
 
+            <!-- 公网穿透 / 自定义地址配置入口 -->
             <TextView
                 android:id="@+id/tv_toggle_manual_ip"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="跨网段或未搜到电脑？手动指定电脑 IP"
+                android:layout_marginTop="12dp"
+                android:text="公网穿透 / 手动地址设置 ▾"
                 android:textSize="12sp"
+                android:fontFamily="sans-serif-medium"
                 android:textColor="@color/text_muted" />
 
             <LinearLayout
@@ -226,9 +226,9 @@
                     android:layout_width="0dp"
                     android:layout_height="40dp"
                     android:layout_weight="1"
-                    android:hint="如 192.168.1.100"
+                    android:hint="https://clip.example.com 或局域网 IP"
                     android:inputType="textUri"
-                    android:textSize="13sp"
+                    android:textSize="12sp"
                     android:fontFamily="monospace"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_muted"
@@ -236,13 +236,15 @@
                     android:paddingStart="10dp"
                     android:paddingEnd="10dp" />
 
-                <Button
+                <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_apply_manual_ip"
+                    style="@style/CrossClipButtonSecondary"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
                     android:layout_marginStart="8dp"
-                    android:text="连接此 IP"
-                    android:textAllCaps="false"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="保存并连"
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
@@ -277,7 +279,8 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:paddingEnd="8dp">
 
                     <TextView
                         android:layout_width="wrap_content"
@@ -312,23 +315,23 @@
                 android:layout_marginTop="10dp"
                 android:visibility="gone">
 
-                <Button
+                <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_test_send"
+                    style="@style/CrossClipButtonPrimary"
                     android:layout_width="match_parent"
                     android:layout_height="40dp"
                     android:text="发送当前手机剪贴板到电脑"
-                    android:textAllCaps="false"
                     android:textSize="13sp" />
             </LinearLayout>
 
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
-                android:background="@color/surface_recessed"
-                android:layout_marginTop="12dp"
-                android:layout_marginBottom="12dp" />
+                android:background="@color/card_stroke"
+                android:layout_marginTop="14dp"
+                android:layout_marginBottom="14dp" />
 
-            <!-- 特权守护状态条目（展示 Shizuku 直连或 ClipShellDaemon 独立存活） -->
+            <!-- 特权守护状态条目 -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -340,7 +343,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:orientation="vertical"
-                    android:paddingEnd="8dp">
+                    android:paddingEnd="10dp">
 
                     <LinearLayout
                         android:layout_width="wrap_content"
@@ -372,22 +375,20 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="3dp"
-                        android:text="启动一次 Shizuku 即可驻留 UID 2000 守护进程，离开 Wi-Fi 亦不断连"
+                        android:text="启动一次 Shizuku 即可驻留 UID 2000 守护进程，切流量也不掉权"
                         android:textSize="12sp"
                         android:textColor="@color/text_secondary" />
                 </LinearLayout>
 
-                <Button
+                <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_shizuku_auth"
+                    style="@style/CrossClipButtonSecondary"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
-                    android:minHeight="36dp"
-                    android:minWidth="76dp"
+                    android:layout_height="34dp"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp"
                     android:text="去授权"
-                    android:textSize="12sp"
-                    android:textAllCaps="false" />
+                    android:textSize="12sp" />
             </LinearLayout>
 
             <!-- 读写链路自检折叠详情 -->
@@ -423,7 +424,7 @@
                         android:text="收起"
                         android:textSize="12sp"
                         android:fontFamily="sans-serif-medium"
-                        android:textColor="@color/primary"
+                        android:textColor="@color/text_secondary"
                         android:paddingStart="8dp"
                         android:paddingEnd="4dp" />
                 </LinearLayout>
@@ -439,14 +440,15 @@
                     android:textColor="@color/text_secondary" />
             </LinearLayout>
 
-            <Button
+            <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btn_clipboard_perm"
+                style="@style/CrossClipButtonSecondary"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:visibility="gone" />
         </LinearLayout>
 
-        <!-- 3. 折叠抽屉 A：后台防杀与系统权限设置（低频配置默认折叠） -->
+        <!-- 3. 折叠抽屉 A：后台防杀与系统权限设置 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -493,7 +495,7 @@
                     android:text="展开"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium"
-                    android:textColor="@color/primary"
+                    android:textColor="@color/text_secondary"
                     android:paddingStart="8dp"
                     android:paddingEnd="4dp" />
             </LinearLayout>
@@ -509,8 +511,8 @@
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="@color/surface_recessed"
-                    android:layout_marginBottom="10dp" />
+                    android:background="@color/card_stroke"
+                    android:layout_marginBottom="12dp" />
 
                 <!-- 后台省电策略 -->
                 <LinearLayout
@@ -523,7 +525,8 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -541,25 +544,23 @@
                             android:textColor="@color/text_secondary" />
                     </LinearLayout>
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_battery_perm"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:minHeight="34dp"
-                        android:minWidth="72dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:layout_height="32dp"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="去设置"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="@color/surface_recessed"
-                    android:layout_marginTop="10dp"
-                    android:layout_marginBottom="10dp" />
+                    android:background="@color/card_stroke"
+                    android:layout_marginTop="11dp"
+                    android:layout_marginBottom="11dp" />
 
                 <!-- 系统自启动权限 -->
                 <LinearLayout
@@ -572,7 +573,8 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -590,25 +592,23 @@
                             android:textColor="@color/text_secondary" />
                     </LinearLayout>
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_autostart_perm"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:minHeight="34dp"
-                        android:minWidth="72dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:layout_height="32dp"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="去设置"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="@color/surface_recessed"
-                    android:layout_marginTop="10dp"
-                    android:layout_marginBottom="10dp" />
+                    android:background="@color/card_stroke"
+                    android:layout_marginTop="11dp"
+                    android:layout_marginBottom="11dp" />
 
                 <!-- 多任务卡片加锁指引 -->
                 <LinearLayout
@@ -621,7 +621,8 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -639,25 +640,23 @@
                             android:textColor="@color/text_secondary" />
                     </LinearLayout>
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_lock_task_guide"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:minHeight="34dp"
-                        android:minWidth="72dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:layout_height="32dp"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="查看指引"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="@color/surface_recessed"
-                    android:layout_marginTop="10dp"
-                    android:layout_marginBottom="10dp" />
+                    android:background="@color/card_stroke"
+                    android:layout_marginTop="11dp"
+                    android:layout_marginBottom="11dp" />
 
                 <!-- 最近任务隐藏 -->
                 <LinearLayout
@@ -670,7 +669,8 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -698,9 +698,9 @@
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="@color/surface_recessed"
-                    android:layout_marginTop="10dp"
-                    android:layout_marginBottom="10dp" />
+                    android:background="@color/card_stroke"
+                    android:layout_marginTop="11dp"
+                    android:layout_marginBottom="11dp" />
 
                 <!-- 常驻通知隐藏 -->
                 <LinearLayout
@@ -713,7 +713,8 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -731,17 +732,15 @@
                             android:textColor="@color/text_secondary" />
                     </LinearLayout>
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_silence_notification"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:minHeight="34dp"
-                        android:minWidth="72dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:layout_height="32dp"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="去关闭"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>
@@ -780,7 +779,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="查看实时网络重连、密文握手与剪贴板守护日志"
+                        android:text="查看双通道切换、密文握手与剪贴板守护日志"
                         android:textSize="12sp"
                         android:textColor="@color/text_muted" />
                 </LinearLayout>
@@ -792,7 +791,7 @@
                     android:text="展开"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium"
-                    android:textColor="@color/primary"
+                    android:textColor="@color/text_secondary"
                     android:paddingStart="8dp"
                     android:paddingEnd="4dp" />
             </LinearLayout>
@@ -818,58 +817,46 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal"
-                    android:layout_marginTop="8dp">
+                    android:layout_marginTop="10dp">
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_view_logs"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
-                        android:minHeight="36dp"
+                        android:layout_height="34dp"
                         android:layout_weight="1"
-                        android:paddingStart="2dp"
-                        android:paddingEnd="2dp"
                         android:text="查看"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_copy_logs"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
-                        android:minHeight="36dp"
+                        android:layout_height="34dp"
                         android:layout_weight="1"
                         android:layout_marginStart="6dp"
-                        android:paddingStart="2dp"
-                        android:paddingEnd="2dp"
                         android:text="复制"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_export_logs"
+                        style="@style/CrossClipButtonSecondary"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
-                        android:minHeight="36dp"
+                        android:layout_height="34dp"
                         android:layout_weight="1"
                         android:layout_marginStart="6dp"
-                        android:paddingStart="2dp"
-                        android:paddingEnd="2dp"
                         android:text="导出"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
 
-                    <Button
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_clear_logs"
+                        style="@style/CrossClipButtonDanger"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
-                        android:minHeight="36dp"
+                        android:layout_height="34dp"
                         android:layout_weight="1"
                         android:layout_marginStart="6dp"
-                        android:paddingStart="2dp"
-                        android:paddingEnd="2dp"
                         android:text="清空"
-                        android:textSize="12sp"
-                        android:textAllCaps="false" />
+                        android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>

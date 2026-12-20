@@ -1,10 +1,261 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ACTIVE_SSE_CLIENTS: usize = 16;
+const RATE_LIMIT_MAX_FAILS: u32 = 5;
+const RATE_LIMIT_LOCK_SECS: u64 = 300;
+const RATE_LIMIT_TTL_SECS: u64 = 600;
+const RATE_LIMIT_MAX_ENTRIES: usize = 4096;
+const RATE_LIMIT_MAX_IN_FLIGHT_PER_IP: u32 = 4;
+
+struct FailRecord {
+    fail_count: u32,
+    in_flight: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+#[derive(Clone)]
+struct AuthRateLimiter {
+    records: Arc<Mutex<HashMap<String, FailRecord>>>,
+}
+
+enum RateLimitCheck {
+    Locked(u64),
+    TooManyConcurrent,
+}
+
+struct AuthAttemptGuard {
+    limiter: AuthRateLimiter,
+    ip: String,
+    finished: bool,
+}
+
+impl AuthAttemptGuard {
+    fn mark_success(mut self) {
+        self.finished = true;
+        self.limiter.finish_success(&self.ip);
+    }
+
+    fn mark_failure(mut self) -> Option<u64> {
+        self.finished = true;
+        self.limiter.finish_failure(&self.ip)
+    }
+
+    fn release_neutral(mut self) {
+        self.finished = true;
+        self.limiter.release_in_flight(&self.ip);
+    }
+}
+
+impl Drop for AuthAttemptGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.limiter.release_in_flight(&self.ip);
+        }
+    }
+}
+
+impl AuthRateLimiter {
+    fn new() -> Self {
+        Self {
+            records: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn evict_if_needed(map: &mut HashMap<String, FailRecord>, now: Instant) {
+        if map.len() <= 256 {
+            return;
+        }
+        map.retain(|_, v| {
+            let locked = v.locked_until.map(|u| u > now).unwrap_or(false);
+            v.in_flight > 0 || locked || now.duration_since(v.last_seen).as_secs() < RATE_LIMIT_TTL_SECS
+        });
+        while map.len() >= RATE_LIMIT_MAX_ENTRIES {
+            let oldest_key = map
+                .iter()
+                .filter(|(_, v)| v.in_flight == 0)
+                .min_by_key(|(_, v)| v.last_seen)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn check_locked_only(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self.records.lock().unwrap();
+        if let Some(rec) = map.get_mut(ip) {
+            if let Some(until) = rec.locked_until {
+                if until > now {
+                    return Some(until.duration_since(now).as_secs().max(1));
+                }
+                rec.locked_until = None;
+                rec.fail_count = 0;
+            }
+        }
+        None
+    }
+
+    /// 原子检查锁定并占位并发认证槽位，彻底阻断并发 TOCTOU 放大爆破
+    fn begin_attempt(&self, ip: &str) -> Result<AuthAttemptGuard, RateLimitCheck> {
+        let now = Instant::now();
+        let mut map = self.records.lock().unwrap();
+        Self::evict_if_needed(&mut map, now);
+        let rec = map.entry(ip.to_string()).or_insert(FailRecord {
+            fail_count: 0,
+            in_flight: 0,
+            locked_until: None,
+            last_seen: now,
+        });
+        rec.last_seen = now;
+        if let Some(until) = rec.locked_until {
+            if until > now {
+                return Err(RateLimitCheck::Locked(until.duration_since(now).as_secs().max(1)));
+            }
+            rec.locked_until = None;
+            rec.fail_count = 0;
+        }
+        if rec.in_flight >= RATE_LIMIT_MAX_IN_FLIGHT_PER_IP
+            || rec.fail_count.saturating_add(rec.in_flight) >= RATE_LIMIT_MAX_FAILS
+        {
+            return Err(RateLimitCheck::TooManyConcurrent);
+        }
+        rec.in_flight = rec.in_flight.saturating_add(1);
+        Ok(AuthAttemptGuard {
+            limiter: self.clone(),
+            ip: ip.to_string(),
+            finished: false,
+        })
+    }
+
+    fn finish_failure(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self.records.lock().unwrap();
+        let rec = map.entry(ip.to_string()).or_insert(FailRecord {
+            fail_count: 0,
+            in_flight: 0,
+            locked_until: None,
+            last_seen: now,
+        });
+        rec.last_seen = now;
+        rec.in_flight = rec.in_flight.saturating_sub(1);
+        rec.fail_count = rec.fail_count.saturating_add(1);
+        if rec.fail_count >= RATE_LIMIT_MAX_FAILS {
+            rec.locked_until = Some(now + Duration::from_secs(RATE_LIMIT_LOCK_SECS));
+            return Some(RATE_LIMIT_LOCK_SECS);
+        }
+        None
+    }
+
+    fn finish_success(&self, ip: &str) {
+        let mut map = self.records.lock().unwrap();
+        if let Some(rec) = map.get_mut(ip) {
+            rec.in_flight = rec.in_flight.saturating_sub(1);
+            rec.fail_count = 0;
+            rec.locked_until = None;
+            if rec.in_flight == 0 {
+                map.remove(ip);
+            }
+        }
+    }
+
+    fn release_in_flight(&self, ip: &str) {
+        let mut map = self.records.lock().unwrap();
+        if let Some(rec) = map.get_mut(ip) {
+            rec.in_flight = rec.in_flight.saturating_sub(1);
+            if rec.in_flight == 0 && rec.fail_count == 0 && rec.locked_until.is_none() {
+                map.remove(ip);
+            }
+        }
+    }
+}
+
+enum BodyReadError {
+    TooLarge,
+    IoOrEncoding,
+}
+
+fn read_limited_body(request: &mut Request) -> Result<String, BodyReadError> {
+    if let Some(len) = request.body_length() {
+        if (len as u64) > MAX_BODY_BYTES {
+            return Err(BodyReadError::TooLarge);
+        }
+    }
+    let mut buf = Vec::new();
+    let mut limited = request.as_reader().take(MAX_BODY_BYTES + 1);
+    if limited.read_to_end(&mut buf).is_err() {
+        return Err(BodyReadError::IoOrEncoding);
+    }
+    if (buf.len() as u64) > MAX_BODY_BYTES {
+        return Err(BodyReadError::TooLarge);
+    }
+    String::from_utf8(buf).map_err(|_| BodyReadError::IoOrEncoding)
+}
+
+/// 提取真实客户端 IP，并标识是否来自本地 Cloudflare Tunnel 反向代理（仅回环连接信任 CF-Connecting-IP）
+fn extract_client_info(request: &Request) -> (String, bool) {
+    let remote_addr = match request.remote_addr() {
+        Some(a) => a,
+        None => return ("unknown".to_string(), false),
+    };
+    let remote_ip = remote_addr.ip().to_string();
+    if remote_addr.ip().is_loopback() {
+        for header in request.headers() {
+            if header.field.equiv("CF-Connecting-IP") {
+                let val = header.value.as_str().trim();
+                if !val.is_empty() {
+                    return (val.to_string(), true);
+                }
+            }
+        }
+    }
+    (remote_ip, false)
+}
+
+fn respond_rate_limited(request: Request, retry_after: u64, cors_header: Header, content_type: Header) {
+    let retry_header = Header::from_bytes(&b"Retry-After"[..], retry_after.to_string().as_bytes()).unwrap();
+    let body = format!(
+        r#"{{"status":"error","message":"rate_limited","retry_after":{}}}"#,
+        retry_after
+    );
+    let resp = Response::from_string(body)
+        .with_status_code(StatusCode(429))
+        .with_header(cors_header)
+        .with_header(content_type)
+        .with_header(retry_header);
+    let _ = request.respond(resp);
+}
+
+fn respond_payload_too_large(request: Request, cors_header: Header, content_type: Header) {
+    let resp = Response::from_string(r#"{"status":"error","message":"payload_too_large"}"#)
+        .with_status_code(StatusCode(413))
+        .with_header(cors_header)
+        .with_header(content_type);
+    let _ = request.respond(resp);
+}
+
+struct SseSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for SseSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct WorkerPool {
     sender: Sender<Box<dyn FnOnce() + Send + 'static>>,
@@ -102,6 +353,8 @@ struct StatusResponse {
     device_name: Option<String>,
     device_id: Option<String>,
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -121,6 +374,11 @@ impl Broadcaster {
         let mut clients = self.clients.lock().unwrap();
         clients.retain(|client| client.send(": keepalive\n\n".to_string()).is_ok());
         !clients.is_empty()
+    }
+
+    pub fn active_client_count(&self) -> usize {
+        let clients = self.clients.lock().unwrap();
+        clients.len()
     }
 
     pub fn new(pin_code: Arc<RwLock<String>>, device_id: String) -> Self {
@@ -154,7 +412,10 @@ impl Broadcaster {
         broadcaster
     }
 
-    pub fn register_peer(&self, ip: String, port: u16, device_id: String, device_name: String) {
+    pub fn register_peer(&self, ip: String, port: u16, device_id: String, device_name: String, is_proxied: bool) {
+        if is_proxied {
+            return;
+        }
         if !ip.starts_with("127.") {
             crate::config::update_persisted_phone_ip(&ip);
         }
@@ -303,6 +564,7 @@ pub fn start_http_server(
     port: u16,
     pin_code: Arc<RwLock<String>>,
     device_name: String,
+    remote_url: Option<String>,
     broadcaster: Broadcaster,
     on_text_received: Arc<dyn Fn(String, String) + Send + Sync + 'static>,
 ) {
@@ -312,6 +574,9 @@ pub fn start_http_server(
         device_name.clone(),
         broadcaster.clone(),
     );
+
+    let rate_limiter = AuthRateLimiter::new();
+    let active_sse_threads = Arc::new(AtomicUsize::new(0));
 
     std::thread::spawn(move || {
         let addr = format!("0.0.0.0:{}", port);
@@ -328,17 +593,29 @@ pub fn start_http_server(
         for request in server.incoming_requests() {
             let pin_code_clone = pin_code.clone();
             let device_name_clone = device_name.clone();
+            let remote_url_clone = remote_url.clone();
             let broadcaster_clone = broadcaster.clone();
             let on_received_clone = on_text_received.clone();
+            let limiter_clone = rate_limiter.clone();
+            let sse_counter_clone = active_sse_threads.clone();
 
-            if request.url().starts_with("/events") {
-                std::thread::spawn(move || {
-                    handle_client_request(
+            let req_path = request.url().split('?').next().unwrap_or("");
+            if req_path == "/events" && *request.method() == Method::Get {
+                // 先在受限线程池中执行前置限流与鉴权，杜绝公网高频 /events 无限 spawn 线程 DoS
+                let (pre_ip, _) = extract_client_info(&request);
+                if let Some(retry_after) = limiter_clone.check_locked_only(&pre_ip) {
+                    let cors = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
+                    let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+                    respond_rate_limited(request, retry_after, cors, ct);
+                    continue;
+                }
+                pool.execute(move || {
+                    handle_events_request(
                         request,
                         pin_code_clone,
-                        device_name_clone,
                         broadcaster_clone,
-                        on_received_clone,
+                        limiter_clone,
+                        sse_counter_clone,
                     );
                 });
             } else {
@@ -347,7 +624,9 @@ pub fn start_http_server(
                         request,
                         pin_code_clone,
                         device_name_clone,
+                        remote_url_clone,
                         broadcaster_clone,
+                        limiter_clone,
                         on_received_clone,
                     );
                 });
@@ -356,11 +635,127 @@ pub fn start_http_server(
     });
 }
 
+fn handle_events_request(
+    request: Request,
+    pin_code: Arc<RwLock<String>>,
+    broadcaster: Broadcaster,
+    rate_limiter: AuthRateLimiter,
+    active_sse_threads: Arc<AtomicUsize>,
+) {
+    let cors_header = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
+    let content_type = Header::from_bytes(
+        &b"Content-Type"[..],
+        &b"application/json; charset=utf-8"[..],
+    )
+    .unwrap();
+
+    let (client_ip, is_proxied) = extract_client_info(&request);
+    let guard = match rate_limiter.begin_attempt(&client_ip) {
+        Ok(g) => g,
+        Err(RateLimitCheck::Locked(secs)) => {
+            respond_rate_limited(request, secs, cors_header, content_type);
+            return;
+        }
+        Err(RateLimitCheck::TooManyConcurrent) => {
+            respond_rate_limited(request, 5, cors_header, content_type);
+            return;
+        }
+    };
+
+    let current_pin = pin_code.read().unwrap().clone();
+    let auth_cipher = extract_auth_cipher_from_request(&request).unwrap_or_default();
+    let verified_payload = verify_auth_cipher(&auth_cipher, &current_pin);
+
+    if verified_payload.is_none() {
+        if let Some(retry_after) = guard.mark_failure() {
+            respond_rate_limited(request, retry_after, cors_header, content_type);
+            return;
+        }
+        let resp_data = serde_json::to_string(&StatusResponse {
+            status: "error".to_string(),
+            auth: Some(false),
+            device_name: None,
+            device_id: None,
+            message: Some("pin_mismatch".to_string()),
+            remote_url: None,
+        })
+        .unwrap();
+        let resp = Response::from_string(resp_data)
+            .with_status_code(StatusCode(403))
+            .with_header(cors_header)
+            .with_header(content_type);
+        let _ = request.respond(resp);
+        return;
+    }
+
+    guard.mark_success();
+
+    // 限制同时活跃的 SSE 线程上限，防止连接泄漏耗尽系统线程
+    let prev = active_sse_threads.fetch_add(1, Ordering::SeqCst);
+    if prev >= MAX_ACTIVE_SSE_CLIENTS {
+        active_sse_threads.fetch_sub(1, Ordering::SeqCst);
+        let resp = Response::from_string(r#"{"status":"error","message":"too_many_sse_clients"}"#)
+            .with_status_code(StatusCode(503))
+            .with_header(cors_header)
+            .with_header(content_type);
+        let _ = request.respond(resp);
+        return;
+    }
+    let slot_guard = SseSlotGuard {
+        counter: active_sse_threads,
+    };
+
+    let payload = verified_payload.unwrap();
+    broadcaster.register_peer(
+        client_ip,
+        payload.client_port.unwrap_or(18237),
+        payload.device_id.unwrap_or_else(|| "android_phone".to_string()),
+        payload.device_name.unwrap_or_else(|| "安卓手机".to_string()),
+        is_proxied,
+    );
+
+    // 鉴权彻底通过后才 spawn 独立长连接写线程，立即释放工作线程池槽位
+    let spawn_res = std::thread::Builder::new()
+        .name("crossclip-sse".to_string())
+        .spawn(move || {
+            let _slot = slot_guard;
+            let (tx, rx) = channel::<String>();
+            {
+                let mut clients = broadcaster.clients.lock().unwrap();
+                clients.push(tx);
+            }
+
+            let mut writer = request.into_writer();
+            let response_line = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            if writer.write_all(response_line.as_bytes()).is_err() {
+                return;
+            }
+            let _ = writer.flush();
+
+            let _ = writer.write_all(b": connected\n\n");
+            let _ = writer.flush();
+
+            while let Ok(msg) = rx.recv() {
+                if writer.write_all(msg.as_bytes()).is_err() {
+                    break;
+                }
+                if writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    if spawn_res.is_err() {
+        // spawn 失败时 slot_guard 会在作用域结束自动回收计数
+    }
+}
+
 fn handle_client_request(
     mut request: Request,
     pin_code: Arc<RwLock<String>>,
     device_name: String,
+    remote_url: Option<String>,
     broadcaster: Broadcaster,
+    rate_limiter: AuthRateLimiter,
     on_text_received: Arc<dyn Fn(String, String) + Send + Sync + 'static>,
 ) {
     let cors_header = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
@@ -375,10 +770,7 @@ fn handle_client_request(
     )
     .unwrap();
 
-    let client_ip = request
-        .remote_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let (client_ip, is_proxied) = extract_client_info(&request);
 
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
@@ -393,14 +785,20 @@ fn handle_client_request(
     }
 
     if path == "/ping" && method == Method::Get {
-        let resp_data = serde_json::to_string(&StatusResponse {
-            status: "ok".to_string(),
-            auth: None,
-            device_name: Some(device_name),
-            device_id: Some(broadcaster.device_id().to_string()),
-            message: None,
-        })
-        .unwrap();
+        // 公网经 Cloudflare 隧道访问时隐藏主机名与设备指纹，仅返回最小健康探针
+        let resp_data = if is_proxied {
+            r#"{"status":"ok"}"#.to_string()
+        } else {
+            serde_json::to_string(&StatusResponse {
+                status: "ok".to_string(),
+                auth: None,
+                device_name: Some(device_name),
+                device_id: Some(broadcaster.device_id().to_string()),
+                message: None,
+                remote_url: None,
+            })
+            .unwrap()
+        };
 
         let resp = Response::from_string(resp_data)
             .with_header(cors_header)
@@ -410,24 +808,54 @@ fn handle_client_request(
     }
 
     if path == "/heartbeat" && method == Method::Post {
-        let mut body = String::new();
-        if request.as_reader().read_to_string(&mut body).is_ok() {
-            if let Ok(req) = serde_json::from_str::<AuthRequest>(&body) {
-                let current_pin = pin_code.read().unwrap().clone();
-                if let Some(ref cipher) = req.auth_cipher {
-                    if let Some(payload) = verify_auth_cipher(cipher, &current_pin) {
-                        let port = payload.client_port.unwrap_or(18237);
-                        let dev_id = payload.device_id.unwrap_or_default();
-                        let dev_name = payload.device_name.unwrap_or_default();
-                        broadcaster.register_peer(client_ip, port, dev_id, dev_name);
-                        let resp = Response::from_string(r#"{"status":"ok"}"#)
-                            .with_header(cors_header)
-                            .with_header(content_type);
-                        let _ = request.respond(resp);
-                        return;
-                    }
+        let guard = match rate_limiter.begin_attempt(&client_ip) {
+            Ok(g) => g,
+            Err(RateLimitCheck::Locked(secs)) => {
+                respond_rate_limited(request, secs, cors_header, content_type);
+                return;
+            }
+            Err(RateLimitCheck::TooManyConcurrent) => {
+                respond_rate_limited(request, 5, cors_header, content_type);
+                return;
+            }
+        };
+        let body = match read_limited_body(&mut request) {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                guard.release_neutral();
+                respond_payload_too_large(request, cors_header, content_type);
+                return;
+            }
+            Err(BodyReadError::IoOrEncoding) => {
+                guard.release_neutral();
+                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
+                    .with_status_code(StatusCode(400))
+                    .with_header(cors_header)
+                    .with_header(content_type);
+                let _ = request.respond(resp);
+                return;
+            }
+        };
+        if let Ok(req) = serde_json::from_str::<AuthRequest>(&body) {
+            let current_pin = pin_code.read().unwrap().clone();
+            if let Some(ref cipher) = req.auth_cipher {
+                if let Some(payload) = verify_auth_cipher(cipher, &current_pin) {
+                    guard.mark_success();
+                    let port = payload.client_port.unwrap_or(18237);
+                    let dev_id = payload.device_id.unwrap_or_default();
+                    let dev_name = payload.device_name.unwrap_or_default();
+                    broadcaster.register_peer(client_ip, port, dev_id, dev_name, is_proxied);
+                    let resp = Response::from_string(r#"{"status":"ok"}"#)
+                        .with_header(cors_header)
+                        .with_header(content_type);
+                    let _ = request.respond(resp);
+                    return;
                 }
             }
+        }
+        if let Some(retry_after) = guard.mark_failure() {
+            respond_rate_limited(request, retry_after, cors_header, content_type);
+            return;
         }
         let resp = Response::from_string(r#"{"status":"error","message":"pin_mismatch"}"#)
             .with_status_code(StatusCode(403))
@@ -437,142 +865,148 @@ fn handle_client_request(
         return;
     }
 
-    if path == "/events" && method == Method::Get {
+    if path == "/auth" && method == Method::Post {
+        let guard = match rate_limiter.begin_attempt(&client_ip) {
+            Ok(g) => g,
+            Err(RateLimitCheck::Locked(secs)) => {
+                respond_rate_limited(request, secs, cors_header, content_type);
+                return;
+            }
+            Err(RateLimitCheck::TooManyConcurrent) => {
+                respond_rate_limited(request, 5, cors_header, content_type);
+                return;
+            }
+        };
+        let body = match read_limited_body(&mut request) {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                guard.release_neutral();
+                respond_payload_too_large(request, cors_header, content_type);
+                return;
+            }
+            Err(BodyReadError::IoOrEncoding) => {
+                guard.release_neutral();
+                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
+                    .with_status_code(StatusCode(400))
+                    .with_header(cors_header)
+                    .with_header(content_type);
+                let _ = request.respond(resp);
+                return;
+            }
+        };
+        let auth_req: Result<AuthRequest, _> = serde_json::from_str(&body);
         let current_pin = pin_code.read().unwrap().clone();
-        let auth_cipher = extract_auth_cipher_from_request(&request).unwrap_or_default();
-        let verified_payload = verify_auth_cipher(&auth_cipher, &current_pin);
 
-        if verified_payload.is_none() {
+        let mut verified: Option<AuthChallengePayload> = None;
+        if let Ok(req) = auth_req {
+            if let Some(ref cipher) = req.auth_cipher {
+                verified = verify_auth_cipher(cipher, &current_pin);
+            }
+        }
+
+        if let Some(payload) = verified {
+            guard.mark_success();
+            let client_port = payload.client_port.unwrap_or(18237);
+            let dev_id = payload.device_id.unwrap_or_else(|| "android_phone".to_string());
+            let dev_name = payload.device_name.unwrap_or_else(|| "安卓手机".to_string());
+            broadcaster.register_peer(client_ip, client_port, dev_id, dev_name, is_proxied);
+
             let resp_data = serde_json::to_string(&StatusResponse {
-                status: "error".to_string(),
-                auth: Some(false),
-                device_name: None,
-                device_id: None,
-                message: Some("pin_mismatch".to_string()),
+                status: "ok".to_string(),
+                auth: Some(true),
+                device_name: Some(device_name),
+                device_id: Some(broadcaster.device_id().to_string()),
+                message: None,
+                remote_url,
             })
             .unwrap();
             let resp = Response::from_string(resp_data)
-                .with_status_code(StatusCode(403))
                 .with_header(cors_header)
                 .with_header(content_type);
             let _ = request.respond(resp);
             return;
         }
-
-        let payload = verified_payload.unwrap();
-        broadcaster.register_peer(
-            client_ip,
-            payload.client_port.unwrap_or(18237),
-            payload.device_id.unwrap_or_else(|| "android_phone".to_string()),
-            payload.device_name.unwrap_or_else(|| "安卓手机".to_string()),
-        );
-
-        let (tx, rx) = channel::<String>();
-        {
-            let mut clients = broadcaster.clients.lock().unwrap();
-            clients.push(tx);
-        }
-
-        let mut writer = request.into_writer();
-        let response_line = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        if writer.write_all(response_line.as_bytes()).is_err() {
+        if let Some(retry_after) = guard.mark_failure() {
+            respond_rate_limited(request, retry_after, cors_header, content_type);
             return;
         }
-        let _ = writer.flush();
-
-        let _ = writer.write_all(b": connected\n\n");
-        let _ = writer.flush();
-
-        while let Ok(msg) = rx.recv() {
-            if writer.write_all(msg.as_bytes()).is_err() {
-                break;
-            }
-            if writer.flush().is_err() {
-                break;
-            }
-        }
-        return;
-    }
-
-    if path == "/auth" && method == Method::Post {
-        let mut body = String::new();
-        if request.as_reader().read_to_string(&mut body).is_ok() {
-            let auth_req: Result<AuthRequest, _> = serde_json::from_str(&body);
-            let current_pin = pin_code.read().unwrap().clone();
-
-            let mut verified: Option<AuthChallengePayload> = None;
-            if let Ok(req) = auth_req {
-                if let Some(ref cipher) = req.auth_cipher {
-                    verified = verify_auth_cipher(cipher, &current_pin);
-                }
-            }
-
-            if let Some(payload) = verified {
-                let client_port = payload.client_port.unwrap_or(18237);
-                let dev_id = payload.device_id.unwrap_or_else(|| "android_phone".to_string());
-                let dev_name = payload.device_name.unwrap_or_else(|| "安卓手机".to_string());
-                broadcaster.register_peer(client_ip, client_port, dev_id, dev_name);
-
-                let resp_data = serde_json::to_string(&StatusResponse {
-                    status: "ok".to_string(),
-                    auth: Some(true),
-                    device_name: Some(device_name),
-                    device_id: Some(broadcaster.device_id().to_string()),
-                    message: None,
-                })
-                .unwrap();
-                let resp = Response::from_string(resp_data)
-                    .with_header(cors_header)
-                    .with_header(content_type);
-                let _ = request.respond(resp);
-            } else {
-                let resp_data = serde_json::to_string(&StatusResponse {
-                    status: "error".to_string(),
-                    auth: Some(false),
-                    device_name: None,
-                    device_id: None,
-                    message: Some("pin_mismatch".to_string()),
-                })
-                .unwrap();
-                let resp = Response::from_string(resp_data)
-                    .with_status_code(StatusCode(403))
-                    .with_header(cors_header)
-                    .with_header(content_type);
-                let _ = request.respond(resp);
-            }
-        }
+        let resp_data = serde_json::to_string(&StatusResponse {
+            status: "error".to_string(),
+            auth: Some(false),
+            device_name: None,
+            device_id: None,
+            message: Some("pin_mismatch".to_string()),
+            remote_url: None,
+        })
+        .unwrap();
+        let resp = Response::from_string(resp_data)
+            .with_status_code(StatusCode(403))
+            .with_header(cors_header)
+            .with_header(content_type);
+        let _ = request.respond(resp);
         return;
     }
 
     if path == "/sync" && method == Method::Post {
-        let mut body = String::new();
-        if request.as_reader().read_to_string(&mut body).is_ok() {
-            if let Ok(sync_req) = serde_json::from_str::<SyncRequest>(&body) {
-                let current_pin = pin_code.read().unwrap().clone();
-                if let Ok(decrypted) = crate::crypto::decrypt(&sync_req.encrypted, &current_pin) {
-                    if crate::crypto::compute_hash(&decrypted) == sync_req.hash {
-                        broadcaster.register_peer(
-                            client_ip,
-                            18237,
-                            "android_phone".to_string(),
-                            "安卓手机".to_string(),
-                        );
+        let guard = match rate_limiter.begin_attempt(&client_ip) {
+            Ok(g) => g,
+            Err(RateLimitCheck::Locked(secs)) => {
+                respond_rate_limited(request, secs, cors_header, content_type);
+                return;
+            }
+            Err(RateLimitCheck::TooManyConcurrent) => {
+                respond_rate_limited(request, 5, cors_header, content_type);
+                return;
+            }
+        };
+        let body = match read_limited_body(&mut request) {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                guard.release_neutral();
+                respond_payload_too_large(request, cors_header, content_type);
+                return;
+            }
+            Err(BodyReadError::IoOrEncoding) => {
+                guard.release_neutral();
+                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
+                    .with_status_code(StatusCode(400))
+                    .with_header(cors_header)
+                    .with_header(content_type);
+                let _ = request.respond(resp);
+                return;
+            }
+        };
+        if let Ok(sync_req) = serde_json::from_str::<SyncRequest>(&body) {
+            let current_pin = pin_code.read().unwrap().clone();
+            if let Ok(decrypted) = crate::crypto::decrypt(&sync_req.encrypted, &current_pin) {
+                if crate::crypto::compute_hash(&decrypted) == sync_req.hash {
+                    guard.mark_success();
+                    broadcaster.register_peer(
+                        client_ip,
+                        18237,
+                        "android_phone".to_string(),
+                        "安卓手机".to_string(),
+                        is_proxied,
+                    );
 
-                        crate::clipboard::set_clipboard_text(&decrypted);
+                    crate::clipboard::set_clipboard_text(&decrypted);
 
-                        let sender = sync_req.sender_id.unwrap_or_else(|| "手机端".to_string());
-                        on_text_received(decrypted, sender);
+                    let sender = sync_req.sender_id.unwrap_or_else(|| "手机端".to_string());
+                    on_text_received(decrypted, sender);
 
-                        let resp = Response::from_string(r#"{"status":"ok","message":"synced"}"#)
-                            .with_header(cors_header)
-                            .with_header(content_type);
-                        let _ = request.respond(resp);
-                        return;
-                    }
+                    let resp = Response::from_string(r#"{"status":"ok","message":"synced"}"#)
+                        .with_header(cors_header)
+                        .with_header(content_type);
+                    let _ = request.respond(resp);
+                    return;
                 }
             }
         }
 
+        if let Some(retry_after) = guard.mark_failure() {
+            respond_rate_limited(request, retry_after, cors_header, content_type);
+            return;
+        }
         let resp = Response::from_string(r#"{"status":"error","message":"invalid_payload"}"#)
             .with_status_code(StatusCode(400))
             .with_header(cors_header)
