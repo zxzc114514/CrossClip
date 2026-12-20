@@ -5,6 +5,7 @@ mod config;
 mod crypto;
 mod ip_util;
 mod mdns;
+mod qr_window;
 mod server;
 mod udp_discovery;
 
@@ -12,6 +13,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -29,19 +31,21 @@ const WM_ENDSESSION: u32 = 0x0016;
 
 const ID_TRAY_STATUS: usize = 1001;
 const ID_TRAY_IP: usize = 1002;
-const ID_TRAY_PIN: usize = 1003;
-const ID_TRAY_REGEN_PIN: usize = 1004;
-const ID_TRAY_TOGGLE_AUTO: usize = 1005;
-const ID_TRAY_AUTO_START: usize = 1006;
-const ID_TRAY_SEND_MANUAL: usize = 1007;
-const ID_TRAY_QUIT: usize = 1008;
-const ID_TRAY_REMOTE_URL: usize = 1009;
+const ID_TRAY_SHOW_QR: usize = 1003;
+const ID_TRAY_COPY_URI: usize = 1004;
+const ID_TRAY_REGEN_KEY: usize = 1005;
+const ID_TRAY_TOGGLE_AUTO: usize = 1006;
+const ID_TRAY_AUTO_START: usize = 1007;
+const ID_TRAY_SEND_MANUAL: usize = 1008;
+const ID_TRAY_QUIT: usize = 1009;
+const ID_TRAY_REMOTE_URL: usize = 1010;
+const ID_TRAY_FINGERPRINT: usize = 1011;
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     if ctrl_type == CTRL_SHUTDOWN_EVENT || ctrl_type == CTRL_LOGOFF_EVENT {
         if let Ok(guard) = GLOBAL_STATE.try_lock() {
             if let Some(ref state) = *guard {
-                state.broadcaster.disconnect_all();
+                state.broadcaster.disconnect_all_and_purge();
             }
         }
         std::process::exit(0);
@@ -53,55 +57,124 @@ static GLOBAL_STATE: Mutex<Option<AppState>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pin_code: Arc<RwLock<String>>,
+    pub secret_key: Arc<RwLock<String>>,
+    pub app_config: Arc<Mutex<config::AppConfig>>,
     pub device_name: String,
     pub device_id: String,
     pub http_port: u16,
-    pub main_ip: String,
     pub remote_url: Option<String>,
     pub auto_sync: Arc<AtomicBool>,
     pub broadcaster: server::Broadcaster,
+    pub clip_notify_tx: Sender<()>,
     pub hwnd: isize,
 }
 
 impl AppState {
-    pub fn regen_pin(&self) -> String {
-        let new_pin = config::generate_random_pin();
+    pub fn build_pairing_uri(&self) -> String {
+        let key = self.secret_key.read().unwrap().clone();
+        let lan_ips = ip_util::get_local_lan_ips();
+        config::build_pairing_uri(
+            &key,
+            &self.device_id,
+            &self.device_name,
+            self.http_port,
+            self.remote_url.as_deref(),
+            &lan_ips,
+        )
+    }
+
+    pub fn rotate_secret_key(&self) -> String {
+        let new_key = crypto::generate_master_key();
         {
-            let mut pin_lock = self.pin_code.write().unwrap();
-            *pin_lock = new_pin.clone();
+            let mut key_lock = self.secret_key.write().unwrap();
+            *key_lock = new_key.clone();
         }
-        // 同步持久化写入 config.json
-        config::update_persisted_pin(&new_pin);
-        // 断开旧客户端长连接，强制手机端使用新 PIN 重新握手
-        self.broadcaster.disconnect_all();
+        {
+            let mut cfg = self.app_config.lock().unwrap();
+            cfg.secret_key = new_key.clone();
+            config::save_config(&cfg);
+        }
+        // 断开旧连接并清空重放缓冲与 Nonce 缓存，强制手机端重新扫码配对
+        self.broadcaster.disconnect_all_and_purge();
+        let live_ip = ip_util::get_local_lan_ips()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "未检测到局域网 IP".to_string());
         update_tray_tooltip(
             self.hwnd as HWND,
-            &new_pin,
-            &self.main_ip,
+            &crypto::key_fingerprint(&new_key),
+            &live_ip,
             self.http_port,
             self.auto_sync.load(Ordering::SeqCst),
         );
-        crate::clipboard::set_clipboard_text(&new_pin);
-        new_pin
+        new_key
     }
 
     pub fn toggle_auto_sync(&self) -> bool {
         let current = self.auto_sync.load(Ordering::SeqCst);
         let new_val = !current;
         self.auto_sync.store(new_val, Ordering::SeqCst);
-        config::update_persisted_auto_sync(new_val);
-        let pin = self.pin_code.read().unwrap().clone();
-        update_tray_tooltip(self.hwnd as HWND, &pin, &self.main_ip, self.http_port, new_val);
+        {
+            let mut cfg = self.app_config.lock().unwrap();
+            cfg.auto_sync = new_val;
+            config::save_config(&cfg);
+        }
+        let key = self.secret_key.read().unwrap().clone();
+        let live_ip = ip_util::get_local_lan_ips()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "未检测到局域网 IP".to_string());
+        update_tray_tooltip(
+            self.hwnd as HWND,
+            &crypto::key_fingerprint(&key),
+            &live_ip,
+            self.http_port,
+            new_val,
+        );
         new_val
     }
 
     pub fn send_manual(&self) {
-        if let Some(txt) = crate::clipboard::get_clipboard_text() {
-            if !txt.trim().is_empty() {
-                self.broadcaster.broadcast_text(&txt);
+        let broadcaster = self.broadcaster.clone();
+        std::thread::spawn(move || {
+            if let Some(txt) = crate::clipboard::get_clipboard_text() {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("crossclip://pair?") {
+                    broadcaster.broadcast_text(&txt);
+                }
             }
-        }
+        });
+    }
+}
+
+pub fn build_current_pairing_snapshot() -> Option<(String, String, String, String)> {
+    let state = GLOBAL_STATE.lock().unwrap().clone()?;
+    let key = state.secret_key.read().unwrap().clone();
+    let lan_ips = ip_util::get_local_lan_ips();
+    let uri = config::build_pairing_uri(
+        &key,
+        &state.device_id,
+        &state.device_name,
+        state.http_port,
+        state.remote_url.as_deref(),
+        &lan_ips,
+    );
+    let fp = crypto::key_fingerprint(&key);
+    let lan_text = if lan_ips.is_empty() {
+        "未检测到局域网 IP".to_string()
+    } else {
+        format!("{}:{}", lan_ips[0], state.http_port)
+    };
+    let remote_text = state
+        .remote_url
+        .clone()
+        .unwrap_or_else(|| "未配置（仅局域网）".to_string());
+    Some((uri, fp, lan_text, remote_text))
+}
+
+pub fn rotate_key_from_ui() {
+    if let Some(state) = GLOBAL_STATE.lock().unwrap().clone() {
+        state.rotate_secret_key();
     }
 }
 
@@ -197,13 +270,12 @@ fn set_auto_start(enabled: bool) -> bool {
     }
 }
 
-
-fn update_tray_tooltip(hwnd: HWND, pin: &str, ip: &str, port: u16, auto_sync: bool) {
+fn update_tray_tooltip(hwnd: HWND, fingerprint: &str, ip: &str, port: u16, auto_sync: bool) {
     unsafe {
         let mode_str = if auto_sync { "自动互传" } else { "手动模式" };
         let tip: Vec<u16> = OsStr::new(&format!(
-            "CrossClip 互传 ({})\nIP: {}:{}\nPIN 码: {}",
-            mode_str, ip, port, pin
+            "CrossClip v2 ({})\n局域网: {}:{}\n密钥指纹: {}",
+            mode_str, ip, port, fingerprint
         ))
         .encode_wide()
         .chain(Some(0))
@@ -222,7 +294,6 @@ fn update_tray_tooltip(hwnd: HWND, pin: &str, ip: &str, port: u16, auto_sync: bo
     }
 }
 
-/// 动态创建精致美观的剪贴板互传图标 (天蓝板夹 + 白色互传线，适配 Windows 任务栏)
 unsafe fn create_crossclip_tray_icon() -> HICON {
     let hdc_screen = GetDC(null_mut());
     let hdc_mem = CreateCompatibleDC(hdc_screen);
@@ -237,7 +308,6 @@ unsafe fn create_crossclip_tray_icon() -> HICON {
     let black_brush = CreateSolidBrush(0x000000);
     let white_brush = CreateSolidBrush(0xFFFFFF);
 
-    // 1. 初始化背景透明
     let full_rect = RECT {
         left: 0,
         top: 0,
@@ -247,7 +317,6 @@ unsafe fn create_crossclip_tray_icon() -> HICON {
     FillRect(hdc_mask, &full_rect, white_brush);
     FillRect(hdc_mem, &full_rect, black_brush);
 
-    // 2. 剪贴板主体板身 (天蓝色 #0284C7 -> BGR 0xC78402)
     let clip_brush = CreateSolidBrush(0xC78402);
     let clip_rect = RECT {
         left: 5,
@@ -258,8 +327,7 @@ unsafe fn create_crossclip_tray_icon() -> HICON {
     FillRect(hdc_mem, &clip_rect, clip_brush);
     FillRect(hdc_mask, &clip_rect, black_brush);
 
-    // 3. 顶部金属夹扣
-    let top_clip_brush = CreateSolidBrush(0xE2E8F0); // 银白色
+    let top_clip_brush = CreateSolidBrush(0xE2E8F0);
     let top_clip_rect = RECT {
         left: 10,
         top: 2,
@@ -269,26 +337,10 @@ unsafe fn create_crossclip_tray_icon() -> HICON {
     FillRect(hdc_mem, &top_clip_rect, top_clip_brush);
     FillRect(hdc_mask, &top_clip_rect, black_brush);
 
-    // 4. 白色横线与互传标识
     let line_brush = CreateSolidBrush(0xFFFFFF);
-    let line1 = RECT {
-        left: 9,
-        top: 12,
-        right: 23,
-        bottom: 14,
-    };
-    let line2 = RECT {
-        left: 9,
-        top: 17,
-        right: 23,
-        bottom: 19,
-    };
-    let line3 = RECT {
-        left: 9,
-        top: 22,
-        right: 18,
-        bottom: 24,
-    };
+    let line1 = RECT { left: 9, top: 12, right: 23, bottom: 14 };
+    let line2 = RECT { left: 9, top: 17, right: 23, bottom: 19 };
+    let line3 = RECT { left: 9, top: 22, right: 18, bottom: 24 };
     FillRect(hdc_mem, &line1, line_brush);
     FillRect(hdc_mem, &line2, line_brush);
     FillRect(hdc_mem, &line3, line_brush);
@@ -327,92 +379,71 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            let state_opt = GLOBAL_STATE.lock().unwrap().clone();
-            if let Some(state) = state_opt {
-                if state.auto_sync.load(Ordering::SeqCst) {
-                    // 避让 15ms 允许复制源应用程序完成写操作并安全关闭剪贴板句柄
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                    if let Some(text) = crate::clipboard::on_clipboard_updated() {
-                        state.broadcaster.broadcast_text(&text);
+            // 严禁在 Win32 消息泵线程 sleep 或做网络加密，异步投递给专用剪贴板防抖线程
+            if let Ok(guard) = GLOBAL_STATE.try_lock() {
+                if let Some(ref state) = *guard {
+                    if state.auto_sync.load(Ordering::SeqCst) {
+                        let _ = state.clip_notify_tx.send(());
                     }
                 }
             }
             0
         }
         WM_TRAYICON => {
-            if lparam as u32 == WM_RBUTTONUP || lparam as u32 == WM_LBUTTONUP {
+            let event = lparam as u32;
+            if event == WM_LBUTTONDBLCLK {
+                qr_window::show_pairing_qr_window();
+                return 0;
+            }
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 let state_opt = GLOBAL_STATE.lock().unwrap().clone();
                 if let Some(state) = state_opt {
                     let mut pt: POINT = std::mem::zeroed();
                     GetCursorPos(&mut pt);
 
                     let hmenu = CreatePopupMenu();
-                    let current_pin = state.pin_code.read().unwrap().clone();
+                    let current_key = state.secret_key.read().unwrap().clone();
+                    let fingerprint = crypto::key_fingerprint(&current_key);
                     let is_auto = state.auto_sync.load(Ordering::SeqCst);
-
                     let active_count = state.broadcaster.active_client_count();
-                    let status_text: Vec<u16> =
-                        OsStr::new(&format!("🟢 状态: 运行中 (端口: {} · 已连 {} 台)", state.http_port, active_count))
-                            .encode_wide()
-                            .chain(Some(0))
-                            .collect();
+
                     let live_ip = ip_util::get_local_lan_ips()
                         .first()
                         .cloned()
-                        .unwrap_or_else(|| state.main_ip.clone());
-                    let ip_text: Vec<u16> = OsStr::new(&format!("🌐 局域网 IP: {}", live_ip))
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
+                        .unwrap_or_else(|| "未检测到局域网 IP".to_string());
+
+                    update_tray_tooltip(hwnd, &fingerprint, &live_ip, state.http_port, is_auto);
+
+                    let status_text = to_wide(&format!(
+                        "🟢 CrossClip v2 运行中 (端口 {} · 在线 {} 台)",
+                        state.http_port, active_count
+                    ));
+                    let ip_text = to_wide(&format!("🌐 局域网 IP: {}", live_ip));
                     let remote_label = match state.remote_url {
                         Some(ref u) => format!("☁️ 公网通道: {} (点击复制)", u),
                         None => "☁️ 公网通道: 未配置".to_string(),
                     };
-                    let remote_text: Vec<u16> = OsStr::new(&remote_label)
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
-                    let pin_text: Vec<u16> =
-                        OsStr::new(&format!("🔑 随机 PIN: {} (点击复制)", current_pin))
-                            .encode_wide()
-                            .chain(Some(0))
-                            .collect();
-                    let regen_text: Vec<u16> = OsStr::new("🔄 重新生成随机 PIN 码")
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
+                    let remote_text = to_wide(&remote_label);
+                    let fp_text = to_wide(&format!("🔐 256-bit 密钥指纹: {}", fingerprint));
+                    let show_qr_text = to_wide("📱 显示配对二维码（手机扫码直连）");
+                    let copy_uri_text = to_wide("📋 复制配对链接（手机一键粘贴）");
+                    let regen_text = to_wide("🔄 重置配对密钥（旧设备立即失效）");
 
-                    let auto_str = if is_auto {
+                    let toggle_auto_text = to_wide(if is_auto {
                         "✅ 自动互传模式: 已开启 (点击切换)"
                     } else {
                         "⚪ 自动互传模式: 已关闭 (点击切换)"
-                    };
-                    let toggle_auto_text: Vec<u16> = OsStr::new(auto_str)
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
+                    });
 
                     let is_autostart = is_auto_start_enabled();
-                    let autostart_str = if is_autostart {
+                    let autostart_text = to_wide(if is_autostart {
                         "✅ 开机自启动: 已开启 (点击切换)"
                     } else {
                         "⚪ 开机自启动: 已关闭 (点击切换)"
-                    };
-                    let autostart_text: Vec<u16> = OsStr::new(autostart_str)
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
+                    });
 
-                    let manual_send_text: Vec<u16> =
-                        OsStr::new("📤 手动发送当前剪贴板到手机")
-                            .encode_wide()
-                            .chain(Some(0))
-                            .collect();
-
-                    let quit_text: Vec<u16> = OsStr::new("❌ 退出 CrossClip")
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect();
+                    let manual_send_text = to_wide("📤 手动发送当前剪贴板到手机");
+                    let quit_text = to_wide("❌ 退出 CrossClip");
 
                     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_STATUS, status_text.as_ptr());
                     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_IP, ip_text.as_ptr());
@@ -421,19 +452,16 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_REMOTE_URL, remote_text.as_ptr());
                     }
+                    AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_TRAY_FINGERPRINT, fp_text.as_ptr());
                     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
-                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_PIN, pin_text.as_ptr());
-                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_REGEN_PIN, regen_text.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_SHOW_QR, show_qr_text.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_COPY_URI, copy_uri_text.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_REGEN_KEY, regen_text.as_ptr());
                     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
                     AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_AUTO, toggle_auto_text.as_ptr());
                     AppendMenuW(hmenu, MF_STRING, ID_TRAY_AUTO_START, autostart_text.as_ptr());
                     if !is_auto {
-                        AppendMenuW(
-                            hmenu,
-                            MF_STRING,
-                            ID_TRAY_SEND_MANUAL,
-                            manual_send_text.as_ptr(),
-                        );
+                        AppendMenuW(hmenu, MF_STRING, ID_TRAY_SEND_MANUAL, manual_send_text.as_ptr());
                     }
                     AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
                     AppendMenuW(hmenu, MF_STRING, ID_TRAY_QUIT, quit_text.as_ptr());
@@ -451,14 +479,18 @@ unsafe extern "system" fn wnd_proc(
                     DestroyMenu(hmenu);
                     PostMessageW(hwnd, WM_NULL, 0, 0);
 
-                    if cmd == ID_TRAY_PIN as i32 {
-                        crate::clipboard::set_clipboard_text(&current_pin);
+                    if cmd == ID_TRAY_SHOW_QR as i32 {
+                        qr_window::show_pairing_qr_window();
+                    } else if cmd == ID_TRAY_COPY_URI as i32 {
+                        let uri = state.build_pairing_uri();
+                        crate::clipboard::set_sensitive_clipboard_text(&uri);
                     } else if cmd == ID_TRAY_REMOTE_URL as i32 {
                         if let Some(ref u) = state.remote_url {
                             crate::clipboard::set_clipboard_text(u);
                         }
-                    } else if cmd == ID_TRAY_REGEN_PIN as i32 {
-                        state.regen_pin();
+                    } else if cmd == ID_TRAY_REGEN_KEY as i32 {
+                        state.rotate_secret_key();
+                        qr_window::show_pairing_qr_window();
                     } else if cmd == ID_TRAY_TOGGLE_AUTO as i32 {
                         state.toggle_auto_sync();
                     } else if cmd == ID_TRAY_AUTO_START as i32 {
@@ -467,23 +499,20 @@ unsafe extern "system" fn wnd_proc(
                     } else if cmd == ID_TRAY_SEND_MANUAL as i32 {
                         state.send_manual();
                     } else if cmd == ID_TRAY_QUIT as i32 {
-                        state.broadcaster.disconnect_all();
+                        qr_window::close_if_open();
+                        state.broadcaster.disconnect_all_and_purge();
                         PostQuitMessage(0);
                     }
                 }
             }
             0
         }
-        WM_QUERYENDSESSION => {
-            // 系统正在查询是否可以关机，返回 1 (TRUE) 明确同意关机，绝不阻止
-            1
-        }
+        WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if wparam != 0 {
-                // 系统已确定关机或注销，使用 try_lock 避免锁竞争阻塞关机
                 if let Ok(guard) = GLOBAL_STATE.try_lock() {
                     if let Some(ref state) = *guard {
-                        state.broadcaster.disconnect_all();
+                        state.broadcaster.disconnect_all_and_purge();
                     }
                 }
                 RemoveClipboardFormatListener(hwnd);
@@ -513,7 +542,6 @@ fn main() {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
 
-    // 单实例互斥检查：通过系统命名互斥体彻底防止复数启动
     let mutex_name = to_wide("Local\\CrossClipSingleInstanceMutex");
     let _h_single_instance = unsafe {
         let h = CreateMutexW(null_mut(), 1, mutex_name.as_ptr());
@@ -524,66 +552,73 @@ fn main() {
     };
 
     let cfg = config::load_or_init_config();
-    let initial_pin = cfg.pin_code.clone();
-    let pin_code_arc = Arc::new(RwLock::new(initial_pin.clone()));
+    let initial_key = cfg.secret_key.clone();
+    let secret_key_arc = Arc::new(RwLock::new(initial_key.clone()));
+    let app_config_arc = Arc::new(Mutex::new(cfg.clone()));
     let lan_ips = ip_util::get_local_lan_ips();
     let main_ip = lan_ips
         .first()
         .cloned()
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+        .unwrap_or_else(|| "未检测到局域网 IP".to_string());
     let auto_sync_arc = Arc::new(AtomicBool::new(cfg.auto_sync));
 
-    // 1. 广播器 (用于将电脑剪贴板并发推送到手机)
-    let broadcaster =
-        server::Broadcaster::new(pin_code_arc.clone(), cfg.device_id.clone());
+    let broadcaster = server::Broadcaster::new(secret_key_arc.clone(), cfg.device_id.clone());
 
-    // 2. 启动 UDP 广播自动应答服务 (附带物理 IP，不暴露 PIN 哈希)
+    // 1. 专用剪贴板事件防抖处理线程（彻底解耦 Win32 消息泵，0 阻塞）
+    let (clip_notify_tx, clip_notify_rx) = channel::<()>();
+    {
+        let broadcaster_clip = broadcaster.clone();
+        let auto_sync_clip = auto_sync_arc.clone();
+        std::thread::spawn(move || {
+            while clip_notify_rx.recv().is_ok() {
+                // 25ms 防抖并合并突发连续事件，同时让复制源应用释放剪贴板句柄
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                while clip_notify_rx.try_recv().is_ok() {}
+                if auto_sync_clip.load(Ordering::SeqCst) {
+                    if let Some(text) = crate::clipboard::on_clipboard_updated() {
+                        broadcaster_clip.broadcast_text(&text);
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. 启动 UDP 局域网广播应答服务
     udp_discovery::start_udp_discovery_responder(
         cfg.device_name.clone(),
         cfg.device_id.clone(),
         cfg.http_port,
     );
 
-    // 3. 启动 mDNS 广播
-    let _mdns =
-        mdns::start_mdns_broadcast(&cfg.device_name, cfg.http_port, &cfg.device_id);
+    // 3. 启动 mDNS 广播（已修复 WSL vEthernet 过滤，优先绑定真实 WLAN 网卡）
+    let _mdns = mdns::start_mdns_broadcast(&cfg.device_name, cfg.http_port, &cfg.device_id);
 
-    // 4. 启动 HTTP API 服务与 SSE 下发服务 (非阻塞多线程模型)
-    let pin_for_http = pin_code_arc.clone();
-    let broadcaster_for_server = broadcaster.clone();
-    let on_received = Arc::new(move |_text: String, _sender: String| {
-        // 完全静默写入系统剪贴板
-    });
+    // 4. 启动 HTTP/SSE v2 服务
+    let on_received = Arc::new(move |_text: String, _sender: String| {});
     server::start_http_server(
         cfg.http_port,
-        pin_for_http,
+        secret_key_arc.clone(),
         cfg.device_name.clone(),
         cfg.remote_url.clone(),
-        broadcaster_for_server,
+        broadcaster.clone(),
         on_received,
     );
 
-    // 5. 独立后台剪贴板兜底监控线程 (Win32 原生事件为主，2000ms 轮询超低频防漏)
+    // 5. 低频剪贴板兜底线程（2500ms）
     let auto_sync_for_poll = auto_sync_arc.clone();
     let broadcaster_for_poll = broadcaster.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(2000));
-            if auto_sync_for_poll.load(Ordering::SeqCst) {
-                if let Some(text) = crate::clipboard::on_clipboard_updated() {
-                    broadcaster_for_poll.broadcast_text(&text);
-                }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        if auto_sync_for_poll.load(Ordering::SeqCst) {
+            if let Some(text) = crate::clipboard::on_clipboard_updated() {
+                broadcaster_for_poll.broadcast_text(&text);
             }
         }
     });
 
-    // 6. 纯后台托盘图标与消息循环 (Win32 原生剪贴板监听由主窗口过程捕获)
+    // 6. 顶层无父隐藏窗口 + 托盘消息循环（确保无条件接收 WM_QUERYENDSESSION / WM_ENDSESSION）
     unsafe {
-        let class_name: Vec<u16> = OsStr::new("CrossClipTrayWndMainV2")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
+        let class_name = to_wide("CrossClipTrayWndMainV2");
         let wnd_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -616,27 +651,22 @@ fn main() {
         );
 
         let state = AppState {
-            pin_code: pin_code_arc,
+            secret_key: secret_key_arc,
+            app_config: app_config_arc,
             device_name: cfg.device_name.clone(),
             device_id: cfg.device_id.clone(),
             http_port: cfg.http_port,
-            main_ip: main_ip.clone(),
             remote_url: cfg.remote_url.clone(),
             auto_sync: auto_sync_arc,
             broadcaster,
+            clip_notify_tx,
             hwnd: hwnd as isize,
         };
-        {
-            let mut g = GLOBAL_STATE.lock().unwrap();
-            *g = Some(state);
-        }
+        *GLOBAL_STATE.lock().unwrap() = Some(state);
 
-        // 注册 Win32 系统剪贴板格式监听器至主窗口
         AddClipboardFormatListener(hwnd);
 
-        // 创建现代高清剪贴板互传图标
         let h_icon = create_crossclip_tray_icon();
-
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -650,13 +680,11 @@ fn main() {
         };
 
         let mode_str = if cfg.auto_sync { "自动互传" } else { "手动模式" };
-        let tip: Vec<u16> = OsStr::new(&format!(
-            "CrossClip 互传 ({})\nIP: {}:{}\nPIN 码: {}",
-            mode_str, main_ip, cfg.http_port, initial_pin
-        ))
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+        let fp = crypto::key_fingerprint(&initial_key);
+        let tip = to_wide(&format!(
+            "CrossClip v2 ({})\n局域网: {}:{}\n密钥指纹: {}",
+            mode_str, main_ip, cfg.http_port, fp
+        ));
         let tip_len = tip.len().min(nid.szTip.len() - 1);
         std::ptr::copy_nonoverlapping(tip.as_ptr(), nid.szTip.as_mut_ptr(), tip_len);
 
@@ -664,6 +692,11 @@ fn main() {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // 子按钮获焦时按 ESC 也能立即关闭配对二维码弹窗
+            if msg.message == WM_KEYDOWN && msg.wParam == 0x1B && qr_window::is_qr_window_open() {
+                qr_window::close_if_open();
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

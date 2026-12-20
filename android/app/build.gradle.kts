@@ -11,8 +11,8 @@ android {
         applicationId = "com.crossclip.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.4.1"
+        versionCode = 23
+        versionName = "2.0.0"
     }
 
     signingConfigs {
@@ -52,7 +52,13 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.cardview:cardview:1.0.0")
-    
+
+    // Android Keystore 硬件保护加密存储
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // 纯离线轻量二维码扫描（无 GMS 依赖，适配国产安卓 ROM）
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
     // OkHttp 用于 HTTP 与 SSE 长连接客户端
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
@@ -62,4 +68,7 @@ dependencies {
 
     // LSPosed HiddenApiBypass: 绕过 Android 10+ 对隐藏 AIDL 接口的反射限制
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

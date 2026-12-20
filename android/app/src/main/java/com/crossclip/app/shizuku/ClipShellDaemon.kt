@@ -30,7 +30,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 object ClipShellDaemon {
 
     const val DAEMON_PORT = 18239
-    const val DAEMON_VERSION = 2
+    const val DAEMON_VERSION = 3
+    private const val MAX_IPC_BODY_BYTES = 2 * 1024 * 1024
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
     private const val SHELL_PACKAGE = "com.android.shell"
     private const val LISTENER_CLASS = "android.content.IOnPrimaryClipChangedListener"
     private const val LISTENER_STUB_CLASS = "android.content.IOnPrimaryClipChangedListener\$Stub"
@@ -45,12 +47,19 @@ object ClipShellDaemon {
     @Volatile
     private var targetAppPackage = "com.crossclip.app"
     @Volatile
+    private var ipcToken = ""
+    @Volatile
     private var listenerBinderRef: IBinder? = null
 
     @JvmStatic
     fun main(args: Array<String>) {
-        if (args.isNotEmpty() && args[0].isNotBlank()) {
+        if (args.isNotEmpty() && PACKAGE_NAME_REGEX.matches(args[0].trim())) {
             targetAppPackage = args[0].trim()
+        }
+        ipcToken = (System.getenv("CROSSCLIP_IPC_TOKEN") ?: "").trim()
+        if (ipcToken.length < 32) {
+            System.err.println("[ClipShellDaemon] 缺少有效 CROSSCLIP_IPC_TOKEN，拒绝无鉴权启动")
+            return
         }
 
         bypassHiddenApiRestrictions()
@@ -105,13 +114,24 @@ object ClipShellDaemon {
             } catch (_: Throwable) {}
         }, 3, 5, TimeUnit.SECONDS)
 
-        // 3. 处理来自 CrossClip 主进程的本地 IPC 请求
-        val workerPool = Executors.newCachedThreadPool()
+        // 3. 处理来自 CrossClip 主进程的受保护本地 IPC 请求（有界线程池 + 拒载即时关 Socket 防 FD 泄漏）
+        val workerPool = java.util.concurrent.ThreadPoolExecutor(
+            2,
+            4,
+            30L,
+            TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue(16),
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+        )
         while (isRunning.get()) {
             try {
                 val client = serverSocket.accept()
-                workerPool.execute {
-                    handleIpcClient(client, serverSocket)
+                try {
+                    workerPool.execute {
+                        handleIpcClient(client, serverSocket)
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    try { client.close() } catch (_: Throwable) {}
                 }
             } catch (_: Throwable) {
                 if (!isRunning.get()) break
@@ -150,14 +170,18 @@ object ClipShellDaemon {
             conn.connectTimeout = 300
             conn.readTimeout = 300
             conn.requestMethod = "POST"
+            if (ipcToken.isNotEmpty()) {
+                conn.setRequestProperty("X-IPC-Token", ipcToken)
+            }
             conn.responseCode
             conn.disconnect()
         } catch (_: Throwable) {}
     }
 
-    private fun readHeaderLine(input: java.io.InputStream): String? {
+    private fun readHeaderLine(input: java.io.InputStream, maxBytes: Int = 8192): String? {
         val sb = java.io.ByteArrayOutputStream(128)
         var readAny = false
+        var count = 0
         while (true) {
             val b = input.read()
             if (b == -1) {
@@ -166,6 +190,7 @@ object ClipShellDaemon {
             readAny = true
             if (b == '\n'.code) break
             if (b != '\r'.code) {
+                if (++count > maxBytes) throw IllegalArgumentException("Header line too long")
                 sb.write(b)
             }
         }
@@ -173,6 +198,9 @@ object ClipShellDaemon {
     }
 
     private fun readExactBytes(input: java.io.InputStream, length: Int): ByteArray {
+        if (length < 0 || length > MAX_IPC_BODY_BYTES) {
+            throw IllegalArgumentException("Invalid IPC body length")
+        }
         val buf = ByteArray(length)
         var offset = 0
         while (offset < length) {
@@ -186,9 +214,8 @@ object ClipShellDaemon {
     private fun handleIpcClient(socket: Socket, serverSocket: ServerSocket) {
         try {
             socket.soTimeout = 2500
-            // 仅允许来自 127.0.0.1 的本机请求
             val remoteAddr = socket.inetAddress?.hostAddress ?: ""
-            if (remoteAddr != "127.0.0.1" && remoteAddr != "::1" && !remoteAddr.startsWith("127.")) {
+            if (remoteAddr != "127.0.0.1" && remoteAddr != "::1") {
                 socket.close()
                 return
             }
@@ -203,13 +230,38 @@ object ClipShellDaemon {
             val path = parts[1]
 
             var contentLength = 0
+            var providedToken = ""
+            var headerCount = 0
             while (true) {
                 val line = readHeaderLine(rawInput) ?: break
                 if (line.isEmpty()) break
-                val lower = line.lowercase()
-                if (lower.startsWith("content-length:")) {
-                    contentLength = lower.substring("content-length:".length).trim().toIntOrNull() ?: 0
+                if (++headerCount > 32) {
+                    sendHttpResponse(out, 400, "{\"status\":\"too_many_headers\"}")
+                    return
                 }
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val key = line.substring(0, idx).trim().lowercase()
+                    val value = line.substring(idx + 1).trim()
+                    when (key) {
+                        "content-length" -> contentLength = value.toIntOrNull() ?: -1
+                        "x-ipc-token" -> providedToken = value
+                    }
+                }
+            }
+
+            val tokenOk = providedToken.isNotEmpty() && MessageDigest.isEqual(
+                ipcToken.toByteArray(Charsets.UTF_8),
+                providedToken.toByteArray(Charsets.UTF_8)
+            )
+            if (!tokenOk) {
+                sendHttpResponse(out, 403, "{\"status\":\"unauthorized\"}")
+                return
+            }
+
+            if (contentLength < 0 || contentLength > MAX_IPC_BODY_BYTES) {
+                sendHttpResponse(out, 413, "{\"status\":\"payload_too_large\"}")
+                return
             }
 
             val body = if (contentLength > 0) {
@@ -268,6 +320,9 @@ object ClipShellDaemon {
     private fun sendHttpResponse(out: OutputStream, code: Int, json: String) {
         val statusText = when (code) {
             200 -> "OK"
+            400 -> "Bad Request"
+            403 -> "Forbidden"
+            413 -> "Payload Too Large"
             500 -> "Internal Server Error"
             else -> "Not Found"
         }
@@ -435,6 +490,7 @@ object ClipShellDaemon {
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setRequestProperty("X-IPC-Token", ipcToken)
             val payload = JSONObject().apply {
                 put("text", text)
             }.toString().toByteArray(Charsets.UTF_8)

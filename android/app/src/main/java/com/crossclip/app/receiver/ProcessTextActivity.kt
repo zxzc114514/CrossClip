@@ -9,9 +9,14 @@ class ProcessTextActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val selectedText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
-        if (!selectedText.isNullOrEmpty()) {
-            SyncForegroundService.instance?.sendTextManual(selectedText)
+        if (intent?.action == Intent.ACTION_PROCESS_TEXT) {
+            val selectedText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            if (!selectedText.isNullOrEmpty()
+                && selectedText.length <= 256 * 1024
+                && !selectedText.trim().startsWith("crossclip://pair?", ignoreCase = true)
+            ) {
+                SyncForegroundService.instance?.sendTextManual(selectedText)
+            }
         }
         finish()
     }

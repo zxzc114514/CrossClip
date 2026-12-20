@@ -1,22 +1,29 @@
 package com.crossclip.app.network
 
 import android.util.Log
+import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.util.DebugLogger
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class SseClient(
-    private val onMessageReceived: (encrypted: String, hash: String, senderId: String) -> Unit,
+    private val onTextReceived: (text: String, seq: Long, bootId: String, senderId: String) -> Unit,
     private val onConnectionChanged: (Boolean) -> Unit,
     private val onAuthRejected: (() -> Unit)? = null,
     private val onRateLimited: (() -> Unit)? = null
 ) {
     private val TAG = "CrossClipSSE"
     private val sessionGen = AtomicLong(0)
+    private val lastReceivedSeq = AtomicLong(0)
+    @Volatile
+    private var currentBootId: String = ""
+    private val seenNonces = ConcurrentHashMap<String, Long>()
+
     @Volatile
     private var isClosed = false
     private var thread: Thread? = null
@@ -28,115 +35,153 @@ class SseClient(
     var currentUrl: String = ""
         private set
 
-    // 电脑端每 15 秒发送一次 ": keepalive" 心跳，读超时设为 35 秒兼顾移动网络/公网隧道偶发抖动
     private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor(HttpUploader.strictHttpsForPublicInterceptor)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .connectionPool(okhttp3.ConnectionPool(2, 2, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .build()
 
+    @Synchronized
+    fun resetSeq(newSeq: Long = 0L, newBootId: String = "") {
+        lastReceivedSeq.set(newSeq.coerceAtLeast(0L))
+        currentBootId = newBootId
+        seenNonces.clear()
+    }
+
+    private fun checkAndRecordNonce(nonce: String): Boolean {
+        val trimmed = nonce.trim()
+        if (trimmed.length !in 16..128) return false
+        val now = System.currentTimeMillis()
+        val cutoff = now - NONCE_TTL_MS
+        if (seenNonces.size > 512) {
+            seenNonces.entries.removeIf { it.value < cutoff }
+        }
+        if (seenNonces.size >= MAX_SEEN_NONCES) {
+            seenNonces.entries.removeIf { it.value < cutoff }
+            if (seenNonces.size >= MAX_SEEN_NONCES) {
+                return false
+            }
+        }
+        var accepted = false
+        seenNonces.compute(trimmed) { _, prev ->
+            if (prev == null || prev < cutoff) {
+                accepted = true
+                now
+            } else {
+                prev
+            }
+        }
+        return accepted
+    }
+
+    @Synchronized
     fun connect(
-        url: String,
-        pinCode: String,
+        baseEventsUrl: String,
+        secretKey: String,
         deviceId: String = "android_phone",
-        deviceName: String = "安卓手机"
+        deviceName: String = "安卓手机",
+        initialLastSeq: Long = 0L,
+        expectedBootId: String = ""
     ) {
-        disconnect(notifyChange = false)
+        disconnectInternal(notifyChange = false)
         isClosed = false
-        currentUrl = url
+        currentUrl = baseEventsUrl
+        if (expectedBootId.isNotEmpty() && currentBootId.isNotEmpty() && expectedBootId != currentBootId) {
+            lastReceivedSeq.set(initialLastSeq.coerceAtLeast(0L))
+            currentBootId = expectedBootId
+            seenNonces.clear()
+        } else {
+            if (expectedBootId.isNotEmpty()) currentBootId = expectedBootId
+            if (initialLastSeq > lastReceivedSeq.get()) {
+                lastReceivedSeq.set(initialLastSeq)
+            }
+        }
         val myGen = sessionGen.incrementAndGet()
 
         thread = Thread {
-            Log.i(TAG, "正在建立 SSE 剪贴板加密长连接: $url")
-            DebugLogger.log("SSE", "开始发起 SSE 加密长连接: $url (gen=$myGen)")
+            Log.i(TAG, "正在建立 v2 SSE 加密长连接: $baseEventsUrl")
+            DebugLogger.log("SSE", "发起 v2 SSE 长连接: $baseEventsUrl (gen=$myGen, lastSeq=${lastReceivedSeq.get()})")
             var backoffMs = 1500L
 
             while (!isClosed && sessionGen.get() == myGen) {
                 var call: Call? = null
                 var response: okhttp3.Response? = null
                 try {
-                    val authCipher = HttpUploader.buildAuthCipher(pinCode, deviceId, deviceName, 18237)
-                    val request = Request.Builder()
-                        .url(url)
+                    val (authCipher, _) = HttpUploader.buildAuthCipher(
+                        secretKey,
+                        CryptoUtil.AAD_AUTH_EVENTS,
+                        deviceId,
+                        deviceName
+                    )
+                    val seqNow = lastReceivedSeq.get()
+                    val finalUrl = if (seqNow > 0) "$baseEventsUrl?last_seq=$seqNow" else baseEventsUrl
+                    val reqBuilder = Request.Builder()
+                        .url(finalUrl)
                         .header("Accept", "text/event-stream")
                         .header("Cache-Control", "no-cache")
                         .header("X-Auth-Cipher", authCipher)
-                        .build()
+                    if (seqNow > 0) {
+                        reqBuilder.header("Last-Event-ID", seqNow.toString())
+                    }
 
-                    call = client.newCall(request)
+                    call = client.newCall(reqBuilder.build())
                     currentCall = call
                     response = call.execute()
                     currentResponse = response
-                    if (sessionGen.get() != myGen || isClosed) {
-                        break
-                    }
+                    if (sessionGen.get() != myGen || isClosed) break
+
                     if (response.isSuccessful) {
                         backoffMs = 1500L
                         onConnectionChanged(true)
-                        DebugLogger.log("SSE", "SSE 长连接建立成功 ($url, 状态码: ${response.code})")
+                        DebugLogger.log("SSE", "v2 SSE 建立成功 ($finalUrl)")
                         val source = response.body?.source()
                         if (source != null) {
                             while (!isClosed && sessionGen.get() == myGen && !source.exhausted()) {
-                                val line = source.readUtf8Line() ?: break
+                                val line = try {
+                                    source.readUtf8LineStrict(MAX_SSE_LINE_BYTES)
+                                } catch (_: java.io.EOFException) {
+                                    break
+                                }
                                 if (isClosed || sessionGen.get() != myGen) break
                                 if (line.startsWith("data: ")) {
                                     val data = line.substring(6).trim()
                                     if (data.isNotEmpty()) {
-                                        try {
-                                            val json = JSONObject(data)
-                                            val enc = json.optString("encrypted", "")
-                                            val hash = json.optString("hash", "")
-                                            val sender = json.optString("sender_id", "电脑端")
-                                            if (enc.isNotEmpty() && !isClosed && sessionGen.get() == myGen) {
-                                                DebugLogger.log("SSE", "收到电脑端下发数据: hash=$hash, sender=$sender, 加密包长度=${enc.length}")
-                                                onMessageReceived(enc, hash, sender)
-                                            }
-                                        } catch (e: Exception) {
-                                            DebugLogger.log("SSE", "解析 data JSON 异常: ${e.message}")
-                                        }
+                                        handleIncomingFrame(data, secretKey, myGen)
                                     }
-                                } else if (line.startsWith(": ping") || line.startsWith(": keepalive")) {
-                                    DebugLogger.log("SSE_PING", "收到电脑端保活心跳帧: $line")
                                 }
                             }
-                            DebugLogger.log("SSE", "电脑端 SSE 数据流已断开或退出 ($url)")
+                            DebugLogger.log("SSE", "SSE 数据流断开 ($baseEventsUrl)")
                             if (!isClosed && sessionGen.get() == myGen) {
                                 onConnectionChanged(false)
                             }
                         }
                     } else if (response.code == 403) {
-                        Log.w(TAG, "SSE 连接被拒绝 (403)，PIN 码不匹配")
-                        DebugLogger.log("SSE", "SSE 连接被拒绝 (403)，PIN 码不匹配")
+                        DebugLogger.log("SSE", "SSE 鉴权失败 (403)")
                         onAuthRejected?.invoke()
                         break
                     } else if (response.code == 429) {
-                        Log.w(TAG, "SSE 连接触发限流锁定 (429)")
-                        DebugLogger.log("SSE", "SSE 连接触发限流锁定 (429)")
+                        DebugLogger.log("SSE", "SSE 触发防爆破限流 (429)")
                         onRateLimited?.invoke()
                         break
                     } else {
-                        DebugLogger.log("SSE", "SSE 建立失败，HTTP 状态码: ${response.code}")
+                        DebugLogger.log("SSE", "SSE 建立失败 HTTP ${response.code}")
                         if (!isClosed && sessionGen.get() == myGen) {
                             onConnectionChanged(false)
                         }
                     }
                 } catch (e: Exception) {
                     if (!isClosed && sessionGen.get() == myGen) {
-                        Log.w(TAG, "SSE 连接异常断开: ${e.message}，将在 ${backoffMs}ms 后重试...")
-                        DebugLogger.log("SSE", "SSE 异常断开 ($url): ${e.javaClass.simpleName}: ${e.message}，${backoffMs}ms 后重试")
+                        DebugLogger.log("SSE", "SSE 异常断开 ($baseEventsUrl): ${e.message}，${backoffMs}ms 后重试")
                         onConnectionChanged(false)
                     }
                 } finally {
-                    try {
-                        response?.close()
-                    } catch (_: Exception) {}
-                    if (currentResponse === response) {
-                        currentResponse = null
-                    }
-                    if (currentCall === call) {
-                        currentCall = null
-                    }
+                    try { response?.close() } catch (_: Exception) {}
+                    if (currentResponse === response) currentResponse = null
+                    if (currentCall === call) currentCall = null
                 }
                 if (!isClosed && sessionGen.get() == myGen) {
                     try {
@@ -147,7 +192,6 @@ class SseClient(
                     backoffMs = (backoffMs * 2).coerceAtMost(15000L)
                 }
             }
-            DebugLogger.log("SSE", "SSE 接收循环退出 (gen=$myGen, isClosed=$isClosed)")
         }.apply {
             isDaemon = true
             name = "CrossClip-SSE-$myGen"
@@ -155,7 +199,69 @@ class SseClient(
         }
     }
 
+    private fun handleIncomingFrame(rawJson: String, secretKey: String, myGen: Long) {
+        try {
+            val envelope = JSONObject(rawJson)
+            if (envelope.optInt("v", 1) != 2) return
+            val outerSeq = envelope.optLong("seq", 0L)
+            val senderId = envelope.optString("sender_id", "").trim()
+            val encrypted = envelope.optString("encrypted", "").trim()
+            if (outerSeq <= 0L || senderId.isEmpty() || encrypted.isEmpty()) return
+
+            // 使用绑定了 seq 的 sseClipAad 解密，外层 seq 被篡改将直接 GCM 鉴权失败
+            val decryptedJson = CryptoUtil.decryptWithDomain(
+                encrypted,
+                secretKey,
+                CryptoUtil.DOMAIN_CLIP,
+                CryptoUtil.sseClipAad(senderId, outerSeq)
+            )
+            val inner = JSONObject(decryptedJson)
+            val innerSeq = inner.optLong("seq", -1L)
+            val innerBootId = inner.optString("boot_id", "").trim()
+            val text = inner.optString("text", "")
+            val ts = inner.optLong("ts", 0L)
+            val nonce = inner.optString("nonce", "")
+
+            if (innerSeq != outerSeq) return
+
+            val now = System.currentTimeMillis()
+            if (kotlin.math.abs(now - ts) > 300_000L) {
+                DebugLogger.log("SSE", "丢弃超时剪贴板帧")
+                return
+            }
+            if (!checkAndRecordNonce(nonce)) {
+                DebugLogger.log("SSE", "拦截重放剪贴板帧")
+                return
+            }
+
+            // 检测到桌面端重启（boot_id 变更）时自动重置本地 seq 基线，彻底防止重启后丢消息
+            if (innerBootId.isNotEmpty() && currentBootId.isNotEmpty() && innerBootId != currentBootId) {
+                currentBootId = innerBootId
+                lastReceivedSeq.set(0L)
+            } else if (innerBootId.isNotEmpty() && currentBootId.isEmpty()) {
+                currentBootId = innerBootId
+            }
+
+            if (innerSeq <= lastReceivedSeq.get()) {
+                return
+            }
+            lastReceivedSeq.set(innerSeq)
+
+            if (!isClosed && sessionGen.get() == myGen && text.isNotEmpty()) {
+                DebugLogger.log("SSE", "解密下发剪贴板成功: seq=$innerSeq, len=${text.length}")
+                onTextReceived(text, innerSeq, innerBootId, senderId)
+            }
+        } catch (e: Exception) {
+            DebugLogger.log("SSE", "解密下发剪贴板失败: ${e.javaClass.simpleName}")
+        }
+    }
+
+    @Synchronized
     fun disconnect(notifyChange: Boolean = true) {
+        disconnectInternal(notifyChange)
+    }
+
+    private fun disconnectInternal(notifyChange: Boolean) {
         sessionGen.incrementAndGet()
         isClosed = true
         currentUrl = ""
@@ -163,17 +269,18 @@ class SseClient(
         val respToClose = currentResponse
         currentCall = null
         currentResponse = null
-        try {
-            callToCancel?.cancel()
-        } catch (_: Exception) {}
-        try {
-            respToClose?.close()
-        } catch (_: Exception) {}
+        try { callToCancel?.cancel() } catch (_: Exception) {}
+        try { respToClose?.close() } catch (_: Exception) {}
         thread?.interrupt()
         thread = null
         if (notifyChange) {
             onConnectionChanged(false)
         }
-        DebugLogger.log("SSE", "断开 SSE 长连接")
+    }
+
+    companion object {
+        private const val NONCE_TTL_MS = 360_000L
+        private const val MAX_SEEN_NONCES = 2048
+        private const val MAX_SSE_LINE_BYTES = 4L * 1024L * 1024L
     }
 }

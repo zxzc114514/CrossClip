@@ -24,6 +24,14 @@ object ShizukuPrivilegeHelper {
     private var cachedDaemonAlive = false
     @Volatile
     private var lastDaemonPingMs = 0L
+    @Volatile
+    private var ipcToken: String = ""
+
+    fun setIpcToken(token: String) {
+        if (token.length >= 32) {
+            ipcToken = token
+        }
+    }
 
     /**
      * 检查运行于 UID 2000 的独立守护进程 ClipShellDaemon 是否在线且版本匹配。
@@ -40,6 +48,7 @@ object ShizukuPrivilegeHelper {
             conn.connectTimeout = 250
             conn.readTimeout = 250
             conn.requestMethod = "GET"
+            if (ipcToken.isNotEmpty()) conn.setRequestProperty("X-IPC-Token", ipcToken)
             val code = conn.responseCode
             val versionOk = if (code == 200) {
                 val respStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -68,6 +77,7 @@ object ShizukuPrivilegeHelper {
             conn.connectTimeout = 400
             conn.readTimeout = 400
             conn.requestMethod = "GET"
+            if (ipcToken.isNotEmpty()) conn.setRequestProperty("X-IPC-Token", ipcToken)
             if (conn.responseCode == 200) {
                 val respStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 conn.disconnect()
@@ -99,6 +109,7 @@ object ShizukuPrivilegeHelper {
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            if (ipcToken.isNotEmpty()) conn.setRequestProperty("X-IPC-Token", ipcToken)
             val payload = JSONObject().apply {
                 put("text", text)
             }.toString().toByteArray(Charsets.UTF_8)
@@ -218,10 +229,20 @@ object ShizukuPrivilegeHelper {
                     DebugLogger.log("SHIZUKU_DAEMON", "ClipShellDaemon (UID 2000) 已在线运行中")
                     return@execute
                 }
-                val cmd = "nohup app_process -Djava.class.path=\"$apkPath\" /system/bin " +
+                if (ipcToken.length < 32) {
+                    DebugLogger.log("SHIZUKU_DAEMON", "缺少有效 IPC Token，跳过守护进程启动")
+                    return@execute
+                }
+                // 先清理可能由旧 Token 残留的僵尸守护进程，防止重装/重置 Keystore 后端口 18239 永久冲突
+                runShellCommandWithDetails("pkill -f crossclip_shell_daemon >/dev/null 2>&1 || true")
+                Thread.sleep(150)
+
+                // 保持 env=null 完整继承 Shell 的 PATH/BOOTCLASSPATH/ANDROID_ROOT，改由 stdin 管道注入 Token，绝不进 cmdline 与 Shizuku logcat
+                val cmd = "IFS= read -r CROSSCLIP_IPC_TOKEN && export CROSSCLIP_IPC_TOKEN && " +
+                    "nohup app_process -Djava.class.path=\"$apkPath\" /system/bin " +
                     "--nice-name=crossclip_shell_daemon com.crossclip.app.shizuku.ClipShellDaemon \"$pkg\" " +
-                    ">/dev/null 2>&1 &"
-                val res = runShellCommandWithDetails(cmd)
+                    "</dev/null >/dev/null 2>&1 &"
+                val res = runShellCommandWithDetails(cmd, stdinInput = "$ipcToken\n")
                 Thread.sleep(400)
                 val alive = isShellDaemonAlive(forceCheck = true)
                 DebugLogger.log(
@@ -236,7 +257,7 @@ object ShizukuPrivilegeHelper {
 
     private data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
 
-    private fun runShellCommandWithDetails(command: String): CommandResult {
+    private fun runShellCommandWithDetails(command: String, stdinInput: String? = null): CommandResult {
         return try {
             val method: Method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
@@ -246,6 +267,15 @@ object ShizukuPrivilegeHelper {
             )
             method.isAccessible = true
             val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as java.lang.Process
+
+            if (stdinInput != null) {
+                try {
+                    process.outputStream.use { os ->
+                        os.write(stdinInput.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    }
+                } catch (_: Exception) {}
+            }
 
             val stdoutBuilder = StringBuilder()
             val stderrBuilder = StringBuilder()

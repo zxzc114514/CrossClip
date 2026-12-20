@@ -24,7 +24,6 @@ object DebugLogger {
     private const val TAG = "CrossClipDebug"
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
     private var internalLogFile: File? = null
-    private var externalLogFile: File? = null
 
     val sessionId: String = java.util.UUID.randomUUID().toString().take(8)
     private val appStartTimeMs = System.currentTimeMillis()
@@ -32,12 +31,14 @@ object DebugLogger {
     fun init(context: Context) {
         try {
             val appCtx = context.applicationContext
-            internalLogFile = File(appCtx.filesDir, "crossclip_debug.log")
-            
-            val extDir = appCtx.getExternalFilesDir(null)
-            if (extDir != null) {
-                externalLogFile = File(extDir, "crossclip_debug.log")
-            }
+            val logDir = File(appCtx.filesDir, "logs")
+            if (!logDir.exists()) logDir.mkdirs()
+            internalLogFile = File(logDir, "crossclip_debug.log")
+            // 清理历史上写入外部存储的旧日志，避免敏感拓扑信息暴露
+            try {
+                appCtx.getExternalFilesDir(null)?.let { File(it, "crossclip_debug.log").delete() }
+                File(appCtx.filesDir, "crossclip_debug.log").delete()
+            } catch (_: Exception) {}
         } catch (e: Exception) {
             Log.w(TAG, "初始化日志文件失败: ${e.message}")
         }
@@ -65,7 +66,6 @@ object DebugLogger {
         }
 
         writeToFile(internalLogFile, entry)
-        writeToFile(externalLogFile, entry)
     }
 
     private fun writeToFile(file: File?, text: String) {
@@ -83,13 +83,9 @@ object DebugLogger {
         } catch (_: Exception) {}
     }
 
-    fun getPrimaryLogFile(): File? {
-        return externalLogFile?.takeIf { it.exists() } ?: internalLogFile
-    }
+    fun getPrimaryLogFile(): File? = internalLogFile
 
-    fun getLogFilePath(): String {
-        return externalLogFile?.absolutePath ?: internalLogFile?.absolutePath ?: "未知路径"
-    }
+    fun getLogFilePath(): String = internalLogFile?.absolutePath ?: "应用私有目录"
 
     @Synchronized
     fun readTail(maxLines: Int = 200): String {
@@ -118,7 +114,6 @@ object DebugLogger {
     fun clear(): Boolean {
         return try {
             internalLogFile?.delete()
-            externalLogFile?.delete()
             log("LOG", "日志文件已清空")
             true
         } catch (e: Exception) {
@@ -135,11 +130,7 @@ object DebugLogger {
 
         try {
             val authority = "${context.packageName}.fileprovider"
-            val uri: Uri = try {
-                FileProvider.getUriForFile(context, authority, file)
-            } catch (_: Exception) {
-                Uri.fromFile(file)
-            }
+            val uri: Uri = FileProvider.getUriForFile(context, authority, file)
 
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"

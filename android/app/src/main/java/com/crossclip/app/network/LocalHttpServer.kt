@@ -1,83 +1,87 @@
 package com.crossclip.app.network
 
 import android.util.Log
+import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.util.DebugLogger
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 手机端本地轻量级 HTTP 服务端 (监听端口 18237)
- * 采用原生 ServerSocket + 线程池实现，体积极小，零第三方依赖。
- * 电脑端复制文本时，直接向手机 http://<手机IP>:18237/sync 发起 HTTP POST 推送。
+ * 手机端纯回环 HTTP 服务（仅绑定 127.0.0.1:18237），强制校验 256-bit 随机 X-IPC-Token。
+ * 彻底阻断同设备其他第三方 App 通过本机回环向电脑端注入剪贴板内容。
  */
 class LocalHttpServer(
     private val port: Int = 18237,
-    private val onWakeupReceived: ((remoteIp: String, pcIp: String, pcPort: Int, deviceId: String, deviceName: String) -> Unit)? = null,
-    private val onLocalDaemonClipReceived: ((text: String) -> Unit)? = null,
-    private val onSyncReceived: (encrypted: String, hash: String, senderId: String) -> Unit
+    private val ipcToken: String,
+    private val onLocalDaemonClipReceived: ((text: String) -> Unit)? = null
 ) {
     private val TAG = "LocalHttpServer"
     private var serverSocket: ServerSocket? = null
     private val isRunning = AtomicBoolean(false)
-    private val threadPool = Executors.newCachedThreadPool()
+    private val threadPool = ThreadPoolExecutor(
+        2,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(16),
+        ThreadPoolExecutor.AbortPolicy()
+    )
     private var acceptThread: Thread? = null
 
     fun start() {
-        if (isRunning.getAndSet(true)) {
-            Log.d(TAG, "本地 HTTP 服务已在运行中")
-            return
-        }
+        if (isRunning.getAndSet(true)) return
 
         acceptThread = Thread {
             try {
-                serverSocket = ServerSocket(port).apply {
+                serverSocket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1")).apply {
                     reuseAddress = true
                 }
-                Log.i(TAG, "本地微型 HTTP 服务已启动，监听端口: $port")
-                DebugLogger.log("LOCAL_HTTP", "本地微型 HTTP 服务已启动，监听端口: $port")
+                DebugLogger.log("LOCAL_HTTP", "受保护回环服务已启动: 127.0.0.1:$port")
 
                 while (isRunning.get()) {
                     val clientSocket = try {
                         serverSocket?.accept() ?: break
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         if (!isRunning.get()) break
-                        Log.w(TAG, "accept 异常: ${e.message}")
                         continue
                     }
-                    threadPool.execute {
-                        handleClient(clientSocket)
+                    try {
+                        threadPool.execute { handleClient(clientSocket) }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        try { clientSocket.close() } catch (_: Exception) {}
                     }
                 }
             } catch (e: Exception) {
                 if (isRunning.get()) {
-                    Log.e(TAG, "本地 HTTP 服务异常退出: ${e.message}")
-                    DebugLogger.log("LOCAL_HTTP", "本地 HTTP 服务异常退出: ${e.message}", e)
+                    Log.e(TAG, "回环服务异常退出: ${e.message}")
+                    DebugLogger.log("LOCAL_HTTP", "回环服务异常退出: ${e.message}", e)
                 }
             }
         }.apply {
             isDaemon = true
-            name = "CrossClip-LocalHttpServer"
+            name = "CrossClip-LoopbackServer"
             start()
         }
     }
 
-    private fun readAsciiLine(input: java.io.InputStream): String? {
+    private fun readAsciiLine(input: java.io.InputStream, maxBytes: Int = 8192): String? {
         val sb = java.io.ByteArrayOutputStream(128)
         var readAny = false
+        var count = 0
         while (true) {
             val b = input.read()
-            if (b == -1) {
-                return if (readAny) sb.toString(Charsets.UTF_8.name()) else null
-            }
+            if (b == -1) return if (readAny) sb.toString(Charsets.UTF_8.name()) else null
             readAny = true
             if (b == '\n'.code) break
             if (b != '\r'.code) {
+                if (++count > maxBytes) throw IllegalArgumentException("Header line too long")
                 sb.write(b)
             }
         }
@@ -85,6 +89,9 @@ class LocalHttpServer(
     }
 
     private fun readExactBytes(input: java.io.InputStream, length: Int): ByteArray {
+        if (length < 0 || length > MAX_BODY_BYTES) {
+            throw IllegalArgumentException("Invalid body length")
+        }
         val buf = ByteArray(length)
         var offset = 0
         while (offset < length) {
@@ -96,112 +103,92 @@ class LocalHttpServer(
     }
 
     private fun handleClient(socket: Socket) {
-        val remoteIp = socket.inetAddress?.hostAddress ?: "未知"
+        val remoteIp = socket.inetAddress?.hostAddress ?: ""
         try {
+            if (remoteIp != "127.0.0.1" && remoteIp != "::1") {
+                socket.close()
+                return
+            }
             socket.soTimeout = 3000
             val rawInput = socket.getInputStream()
             val outputStream = socket.getOutputStream()
 
-            // 1. 读取请求行
             val requestLine = readAsciiLine(rawInput) ?: return
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
             val path = parts[1]
 
-            // 2. 读取 Header
             var contentLength = 0
+            var providedToken = ""
+            var headerCount = 0
             while (true) {
                 val line = readAsciiLine(rawInput) ?: break
                 if (line.isEmpty()) break
-                val headerLower = line.lowercase()
-                if (headerLower.startsWith("content-length:")) {
-                    contentLength = headerLower.substring("content-length:".length).trim().toIntOrNull() ?: 0
+                if (++headerCount > 32) {
+                    sendResponse(outputStream, 400, "{\"error\":\"too_many_headers\"}")
+                    return
+                }
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val key = line.substring(0, idx).trim().lowercase()
+                    val value = line.substring(idx + 1).trim()
+                    when (key) {
+                        "content-length" -> contentLength = value.toIntOrNull() ?: -1
+                        "x-ipc-token" -> providedToken = value
+                    }
                 }
             }
 
-            // 3. 按精确 UTF-8 字节数读取 Body，避免多字节字符下按字符数读取导致阻塞超时
-            val body = if (contentLength > 0) {
-                String(readExactBytes(rawInput, contentLength), Charsets.UTF_8)
-            } else {
-                ""
+            if (!CryptoUtil.constantTimeEquals(ipcToken, providedToken)) {
+                sendResponse(outputStream, 403, "{\"error\":\"unauthorized\"}")
+                return
             }
 
-            // 4. 路由处理
+            if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
+                sendResponse(outputStream, 413, "{\"error\":\"payload_too_large\"}")
+                return
+            }
+
+            val body = if (contentLength > 0) {
+                String(readExactBytes(rawInput, contentLength), Charsets.UTF_8)
+            } else ""
+
             when {
-                path == "/sync" && method == "POST" -> {
+                path == "/local_clip" && method == "POST" -> {
                     try {
                         val json = JSONObject(body)
-                        val enc = json.optString("encrypted", "")
-                        val hash = json.optString("hash", "")
-                        val sender = json.optString("sender_id", "电脑端")
-                        if (enc.isNotEmpty()) {
-                            DebugLogger.log("LOCAL_HTTP", "收到电脑端对等 HTTP POST 推送: remote=$remoteIp, hash=$hash, 加密包长度=${enc.length}")
-                            onSyncReceived(enc, hash, sender)
-                            sendResponse(outputStream, 200, "{\"status\":\"ok\"}")
-                        } else {
-                            sendResponse(outputStream, 400, "{\"error\":\"missing_encrypted_payload\"}")
+                        val text = json.optString("text", "")
+                        if (text.isNotEmpty()) {
+                            onLocalDaemonClipReceived?.invoke(text)
                         }
-                    } catch (e: Exception) {
-                        DebugLogger.log("LOCAL_HTTP", "解析电脑端推送 JSON 异常: ${e.message}")
+                        sendResponse(outputStream, 200, "{\"status\":\"ok\"}")
+                    } catch (_: Exception) {
                         sendResponse(outputStream, 400, "{\"error\":\"invalid_json\"}")
                     }
                 }
-                path == "/wakeup" -> {
-                    try {
-                        val json = if (body.isNotEmpty()) JSONObject(body) else JSONObject()
-                        val reqPcIp = json.optString("pc_ip", "").ifEmpty { remoteIp }
-                        val reqPort = json.optInt("pc_port", 18236)
-                        val devId = json.optString("device_id", "")
-                        val devName = json.optString("device_name", "Windows 电脑")
-                        DebugLogger.log("LOCAL_HTTP", "收到电脑端主动唤醒请求: remote=$remoteIp, pcIp=$reqPcIp, port=$reqPort, id=$devId, name=$devName")
-                        onWakeupReceived?.invoke(remoteIp, reqPcIp, reqPort, devId, devName)
-                        sendResponse(outputStream, 200, "{\"status\":\"ok\",\"message\":\"awake\"}")
-                    } catch (e: Exception) {
-                        DebugLogger.log("LOCAL_HTTP", "处理 /wakeup 请求异常: ${e.message}")
-                        sendResponse(outputStream, 200, "{\"status\":\"ok\"}")
-                    }
-                }
-                path == "/local_clip" && method == "POST" -> {
-                    if (remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp.startsWith("127.")) {
-                        try {
-                            val json = JSONObject(body)
-                            val text = json.optString("text", "")
-                            if (text.isNotEmpty()) {
-                                onLocalDaemonClipReceived?.invoke(text)
-                            }
-                            sendResponse(outputStream, 200, "{\"status\":\"ok\"}")
-                        } catch (e: Exception) {
-                            sendResponse(outputStream, 400, "{\"error\":\"invalid_json\"}")
-                        }
-                    } else {
-                        sendResponse(outputStream, 400, "{\"error\":\"forbidden\"}")
-                    }
-                }
-                path == "/ping" -> {
-                    sendResponse(outputStream, 200, "{\"status\":\"pong\"}")
-                }
-                else -> {
-                    sendResponse(outputStream, 404, "{\"error\":\"not_found\"}")
-                }
+                path == "/ping" -> sendResponse(outputStream, 200, "{\"status\":\"pong\"}")
+                else -> sendResponse(outputStream, 404, "{\"error\":\"not_found\"}")
             }
-        } catch (e: Exception) {
-            DebugLogger.log("LOCAL_HTTP", "处理来自 $remoteIp 的 HTTP 请求异常: ${e.message}")
+        } catch (_: Exception) {
         } finally {
-            try {
-                socket.close()
-            } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
     private fun sendResponse(out: OutputStream, code: Int, jsonBody: String) {
-        val statusText = if (code == 200) "OK" else if (code == 400) "Bad Request" else "Not Found"
+        val statusText = when (code) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            403 -> "Forbidden"
+            413 -> "Payload Too Large"
+            else -> "Not Found"
+        }
         val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 $code $statusText\r\n" +
-                "Content-Type: application/json; charset=utf-8\r\n" +
-                "Content-Length: ${bodyBytes.size}\r\n" +
-                "Connection: close\r\n" +
-                "Access-Control-Allow-Origin: *\r\n\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${bodyBytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(bodyBytes)
         out.flush()
@@ -209,12 +196,14 @@ class LocalHttpServer(
 
     fun stop() {
         isRunning.set(false)
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {}
+        try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         acceptThread?.interrupt()
         acceptThread = null
-        DebugLogger.log("LOCAL_HTTP", "已停止本地微型 HTTP 服务")
+        threadPool.shutdownNow()
+    }
+
+    companion object {
+        private const val MAX_BODY_BYTES = 2 * 1024 * 1024
     }
 }

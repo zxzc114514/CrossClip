@@ -77,18 +77,40 @@
                     android:paddingBottom="5dp" />
             </LinearLayout>
 
-            <!-- 实时连接状态指示 -->
-            <TextView
-                android:id="@+id/tv_status"
+            <!-- 实时连接状态与通道胶囊 -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:text="● 正在建立加密同步通道..."
-                android:textSize="14sp"
-                android:fontFamily="sans-serif-medium"
-                android:textColor="@color/text_secondary" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginTop="12dp">
 
-            <!-- 在线设备与通道状态槽位 -->
+                <TextView
+                    android:id="@+id/tv_status"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="● 等待扫码配对电脑"
+                    android:textSize="14sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:textColor="@color/text_secondary" />
+
+                <TextView
+                    android:id="@+id/tv_channel_pill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="未配对"
+                    android:textSize="11sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:textColor="@color/text_secondary"
+                    android:background="@drawable/bg_badge_pill"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp" />
+            </LinearLayout>
+
+            <!-- 在线设备与密钥指纹槽位（点击展开详情卡） -->
             <LinearLayout
                 android:id="@+id/ll_device_header"
                 android:layout_width="match_parent"
@@ -107,7 +129,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="双通道就绪：局域网优先，跨网/流量自动切公网"
+                    android:text="在电脑托盘点击「显示配对二维码」，手机扫码即可直连"
                     android:textSize="12sp"
                     android:fontFamily="monospace"
                     android:textColor="@color/text_secondary" />
@@ -116,7 +138,7 @@
                     android:id="@+id/btn_switch_device"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="切换"
+                    android:text="详情"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium"
                     android:textColor="@color/text_primary"
@@ -125,7 +147,7 @@
                     android:visibility="gone" />
             </LinearLayout>
 
-            <!-- 已连接态横幅（连接成功后自动呈现，替代 PIN 码输入区） -->
+            <!-- 已连接态横幅 -->
             <LinearLayout
                 android:id="@+id/ll_connected_bar"
                 android:layout_width="match_parent"
@@ -146,68 +168,68 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:paddingEnd="8dp"
-                    android:text="AES-256-GCM 端到端加密已就绪，Wi-Fi 与流量无缝切换"
+                    android:text="256-bit 端到端加密已就绪，Wi-Fi 与流量自动切换"
                     android:textSize="12sp"
                     android:textColor="@color/success_color" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btn_rescan_qr_inline"
+                    style="@style/CrossClipButtonSecondary"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="换电脑"
+                    android:textSize="12sp" />
 
                 <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/btn_disconnect_pc"
                     style="@style/CrossClipButtonDanger"
                     android:layout_width="wrap_content"
                     android:layout_height="32dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
                     android:text="断开"
                     android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- 未连接态：6 位 PIN 码输入与墨黑主按钮 -->
+            <!-- 未配对 / 密钥更新态：安卓原生扫码主操作 + 一键粘贴配对链接 -->
             <LinearLayout
-                android:id="@+id/ll_pin_input_row"
+                android:id="@+id/ll_pairing_actions"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
                 android:gravity="center_vertical"
                 android:layout_marginTop="12dp">
 
-                <EditText
-                    android:id="@+id/et_pin_code"
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btn_scan_qr"
+                    style="@style/CrossClipButtonPrimary"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1.2"
+                    android:text="扫码配对电脑"
+                    android:textSize="14sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btn_paste_pairing_uri"
+                    style="@style/CrossClipButtonSecondary"
                     android:layout_width="0dp"
                     android:layout_height="44dp"
                     android:layout_weight="1"
-                    android:hint="输入电脑 6 位 PIN 码"
-                    android:inputType="number"
-                    android:maxLength="6"
-                    android:textSize="15sp"
-                    android:fontFamily="monospace"
-                    android:textStyle="bold"
-                    android:gravity="center"
-                    android:letterSpacing="0.14"
-                    android:textColor="@color/text_primary"
-                    android:textColorHint="@color/text_muted"
-                    android:background="@drawable/bg_input_field"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp" />
-
-                <androidx.appcompat.widget.AppCompatButton
-                    android:id="@+id/btn_connect_pc"
-                    style="@style/CrossClipButtonPrimary"
-                    android:layout_width="wrap_content"
-                    android:layout_height="44dp"
                     android:layout_marginStart="10dp"
-                    android:paddingStart="18dp"
-                    android:paddingEnd="18dp"
-                    android:text="连接电脑"
+                    android:text="粘贴配对链接"
                     android:textSize="13sp" />
             </LinearLayout>
 
-            <!-- 公网穿透 / 自定义地址配置入口 -->
+            <!-- 高级：公网穿透地址微调入口 -->
             <TextView
                 android:id="@+id/tv_toggle_manual_ip"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:text="公网穿透 / 手动地址设置 ▾"
+                android:text="高级：公网穿透域名设置 ▾"
                 android:textSize="12sp"
                 android:fontFamily="sans-serif-medium"
                 android:textColor="@color/text_muted" />
@@ -226,7 +248,7 @@
                     android:layout_width="0dp"
                     android:layout_height="40dp"
                     android:layout_weight="1"
-                    android:hint="https://clip.example.com 或局域网 IP"
+                    android:hint="可选：https://你的公网穿透域名"
                     android:inputType="textUri"
                     android:textSize="12sp"
                     android:fontFamily="monospace"
@@ -244,7 +266,7 @@
                     android:layout_marginStart="8dp"
                     android:paddingStart="14dp"
                     android:paddingEnd="14dp"
-                    android:text="保存并连"
+                    android:text="保存"
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>

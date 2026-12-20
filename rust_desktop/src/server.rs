@@ -1,20 +1,30 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SYNC_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AUTH_BODY_BYTES: u64 = 16 * 1024;
 const MAX_ACTIVE_SSE_CLIENTS: usize = 16;
+const SSE_CHANNEL_CAPACITY: usize = 32;
+const WORKER_QUEUE_CAPACITY: usize = 64;
+
 const RATE_LIMIT_MAX_FAILS: u32 = 5;
 const RATE_LIMIT_LOCK_SECS: u64 = 300;
 const RATE_LIMIT_TTL_SECS: u64 = 600;
 const RATE_LIMIT_MAX_ENTRIES: usize = 4096;
 const RATE_LIMIT_MAX_IN_FLIGHT_PER_IP: u32 = 4;
+
+const AUTH_TIME_WINDOW_MS: u64 = 120_000;
+const NONCE_TTL_SECS: u64 = 300;
+const NONCE_MAX_ENTRIES: usize = 8192;
+const REPLAY_BUFFER_CAPACITY: usize = 16;
+const REPLAY_MAX_AGE_SECS: u64 = 300;
 
 struct FailRecord {
     fail_count: u32,
@@ -49,11 +59,6 @@ impl AuthAttemptGuard {
         self.finished = true;
         self.limiter.finish_failure(&self.ip)
     }
-
-    fn release_neutral(mut self) {
-        self.finished = true;
-        self.limiter.release_in_flight(&self.ip);
-    }
 }
 
 impl Drop for AuthAttemptGuard {
@@ -71,27 +76,29 @@ impl AuthRateLimiter {
         }
     }
 
-    fn evict_if_needed(map: &mut HashMap<String, FailRecord>, now: Instant) {
+    /// 优先只驱逐未锁定条目；若 4096 条全部处于锁定态则返回 false 进入全局保护，绝不提前解锁攻击者 IP
+    fn evict_unlocked_if_needed(map: &mut HashMap<String, FailRecord>, now: Instant) -> bool {
         if map.len() <= 256 {
-            return;
+            return true;
         }
         map.retain(|_, v| {
             let locked = v.locked_until.map(|u| u > now).unwrap_or(false);
             v.in_flight > 0 || locked || now.duration_since(v.last_seen).as_secs() < RATE_LIMIT_TTL_SECS
         });
         while map.len() >= RATE_LIMIT_MAX_ENTRIES {
-            let oldest_key = map
+            let oldest_unlocked = map
                 .iter()
-                .filter(|(_, v)| v.in_flight == 0)
+                .filter(|(_, v)| v.in_flight == 0 && v.locked_until.map(|u| u <= now).unwrap_or(true))
                 .min_by_key(|(_, v)| v.last_seen)
                 .map(|(k, _)| k.clone());
-            match oldest_key {
+            match oldest_unlocked {
                 Some(k) => {
                     map.remove(&k);
                 }
-                None => break,
+                None => return false,
             }
         }
+        true
     }
 
     fn check_locked_only(&self, ip: &str) -> Option<u64> {
@@ -109,11 +116,13 @@ impl AuthRateLimiter {
         None
     }
 
-    /// 原子检查锁定并占位并发认证槽位，彻底阻断并发 TOCTOU 放大爆破
     fn begin_attempt(&self, ip: &str) -> Result<AuthAttemptGuard, RateLimitCheck> {
         let now = Instant::now();
         let mut map = self.records.lock().unwrap();
-        Self::evict_if_needed(&mut map, now);
+        let can_insert = Self::evict_unlocked_if_needed(&mut map, now);
+        if !can_insert && !map.contains_key(ip) {
+            return Err(RateLimitCheck::Locked(60));
+        }
         let rec = map.entry(ip.to_string()).or_insert(FailRecord {
             fail_count: 0,
             in_flight: 0,
@@ -183,29 +192,85 @@ impl AuthRateLimiter {
     }
 }
 
+/// Fail-Closed O(1) 过期防重放 Nonce 缓存（绝不驱逐未过期 Nonce，满载拒绝请求）
+#[derive(Clone)]
+pub struct NonceCache {
+    inner: Arc<Mutex<NonceCacheInner>>,
+}
+
+struct NonceCacheInner {
+    queue: VecDeque<(Instant, String)>,
+    set: HashSet<String>,
+}
+
+impl NonceCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(NonceCacheInner {
+                queue: VecDeque::new(),
+                set: HashSet::new(),
+            })),
+        }
+    }
+
+    pub fn check_and_insert(&self, nonce: &str) -> bool {
+        let trimmed = nonce.trim();
+        if trimmed.len() < 16 || trimmed.len() > 128 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        while let Some((ts, _)) = guard.queue.front() {
+            if now.duration_since(*ts).as_secs() >= NONCE_TTL_SECS {
+                if let Some((_, expired)) = guard.queue.pop_front() {
+                    guard.set.remove(&expired);
+                }
+            } else {
+                break;
+            }
+        }
+        if guard.set.contains(trimmed) {
+            return false;
+        }
+        if guard.set.len() >= NONCE_MAX_ENTRIES {
+            return false;
+        }
+        let owned = trimmed.to_string();
+        guard.set.insert(owned.clone());
+        guard.queue.push_back((now, owned));
+        true
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.queue.clear();
+        guard.set.clear();
+    }
+}
+
 enum BodyReadError {
     TooLarge,
     IoOrEncoding,
 }
 
-fn read_limited_body(request: &mut Request) -> Result<String, BodyReadError> {
+fn read_limited_body(request: &mut Request, max_bytes: u64) -> Result<String, BodyReadError> {
     if let Some(len) = request.body_length() {
-        if (len as u64) > MAX_BODY_BYTES {
+        if (len as u64) > max_bytes {
             return Err(BodyReadError::TooLarge);
         }
     }
     let mut buf = Vec::new();
-    let mut limited = request.as_reader().take(MAX_BODY_BYTES + 1);
+    let mut limited = request.as_reader().take(max_bytes + 1);
     if limited.read_to_end(&mut buf).is_err() {
         return Err(BodyReadError::IoOrEncoding);
     }
-    if (buf.len() as u64) > MAX_BODY_BYTES {
+    if (buf.len() as u64) > max_bytes {
         return Err(BodyReadError::TooLarge);
     }
     String::from_utf8(buf).map_err(|_| BodyReadError::IoOrEncoding)
 }
 
-/// 提取真实客户端 IP，并标识是否来自本地 Cloudflare Tunnel 反向代理（仅回环连接信任 CF-Connecting-IP）
+/// 提取真实客户端 IP，并严格校验 CF-Connecting-IP 为合法 IpAddr，杜绝超长 Key 注入
 fn extract_client_info(request: &Request) -> (String, bool) {
     let remote_addr = match request.remote_addr() {
         Some(a) => a,
@@ -216,8 +281,8 @@ fn extract_client_info(request: &Request) -> (String, bool) {
         for header in request.headers() {
             if header.field.equiv("CF-Connecting-IP") {
                 let val = header.value.as_str().trim();
-                if !val.is_empty() {
-                    return (val.to_string(), true);
+                if let Ok(parsed_ip) = val.parse::<IpAddr>() {
+                    return (parsed_ip.to_string(), true);
                 }
             }
         }
@@ -225,26 +290,32 @@ fn extract_client_info(request: &Request) -> (String, bool) {
     (remote_ip, false)
 }
 
-fn respond_rate_limited(request: Request, retry_after: u64, cors_header: Header, content_type: Header) {
-    let retry_header = Header::from_bytes(&b"Retry-After"[..], retry_after.to_string().as_bytes()).unwrap();
-    let body = format!(
-        r#"{{"status":"error","message":"rate_limited","retry_after":{}}}"#,
-        retry_after
-    );
-    let resp = Response::from_string(body)
-        .with_status_code(StatusCode(429))
-        .with_header(cors_header)
-        .with_header(content_type)
-        .with_header(retry_header);
-    let _ = request.respond(resp);
+fn json_response(body: String, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
+    let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+    let cache = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap();
+    let nosniff = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap();
+    Response::from_string(body)
+        .with_status_code(StatusCode(status))
+        .with_header(ct)
+        .with_header(cache)
+        .with_header(nosniff)
 }
 
-fn respond_payload_too_large(request: Request, cors_header: Header, content_type: Header) {
-    let resp = Response::from_string(r#"{"status":"error","message":"payload_too_large"}"#)
-        .with_status_code(StatusCode(413))
-        .with_header(cors_header)
-        .with_header(content_type);
-    let _ = request.respond(resp);
+fn respond_rate_limited(request: Request, retry_after: u64) {
+    let retry_header =
+        Header::from_bytes(&b"Retry-After"[..], retry_after.to_string().as_bytes()).unwrap();
+    let body = format!(
+        r#"{{"status":"error","v":2,"message":"rate_limited","retry_after":{}}}"#,
+        retry_after
+    );
+    let _ = request.respond(json_response(body, 429).with_header(retry_header));
+}
+
+fn respond_payload_too_large(request: Request) {
+    let _ = request.respond(json_response(
+        r#"{"status":"error","v":2,"message":"payload_too_large"}"#.to_string(),
+        413,
+    ));
 }
 
 struct SseSlotGuard {
@@ -258,12 +329,12 @@ impl Drop for SseSlotGuard {
 }
 
 struct WorkerPool {
-    sender: Sender<Box<dyn FnOnce() + Send + 'static>>,
+    sender: SyncSender<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 impl WorkerPool {
-    fn new(size: usize) -> Self {
-        let (tx, rx) = channel::<Box<dyn FnOnce() + Send + 'static>>();
+    fn new(size: usize, queue_cap: usize) -> Self {
+        let (tx, rx) = sync_channel::<Box<dyn FnOnce() + Send + 'static>>(queue_cap);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..size {
             let rx = rx.clone();
@@ -279,21 +350,12 @@ impl WorkerPool {
         Self { sender: tx }
     }
 
-    fn execute<F>(&self, f: F)
+    fn try_execute<F>(&self, f: F) -> bool
     where
         F: FnOnce() + Send + 'static,
     {
-        let _ = self.sender.send(Box::new(f));
+        self.sender.try_send(Box::new(f)).is_ok()
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClientPeer {
-    pub ip: String,
-    pub port: u16,
-    pub device_id: String,
-    pub device_name: String,
-    pub last_seen: u64,
 }
 
 #[derive(Deserialize)]
@@ -303,40 +365,105 @@ struct AuthRequest {
 
 #[derive(Deserialize)]
 struct AuthChallengePayload {
-    timestamp: u64,
+    ts: u64,
+    nonce: String,
+    #[allow(dead_code)]
     device_id: Option<String>,
+    #[allow(dead_code)]
     device_name: Option<String>,
-    client_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
 struct SyncRequest {
+    #[serde(default)]
+    v: u8,
+    sender_id: String,
     encrypted: String,
-    hash: String,
-    sender_id: Option<String>,
 }
 
-/// 统一验证 AES-256-GCM 密文挑战令牌（带 5 分钟防重放时间窗校验）
-fn verify_auth_cipher(cipher_b64: &str, current_pin: &str) -> Option<AuthChallengePayload> {
-    if cipher_b64.trim().is_empty() || current_pin.trim().is_empty() {
-        return None;
-    }
-    let decrypted = crate::crypto::decrypt(cipher_b64.trim(), current_pin.trim()).ok()?;
-    let payload: AuthChallengePayload = serde_json::from_str(&decrypted).ok()?;
-    let now_ms = SystemTime::now()
+#[derive(Serialize, Deserialize)]
+struct ClipInnerPayload {
+    text: String,
+    ts: u64,
+    nonce: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SseInnerPayload {
+    text: String,
+    ts: u64,
+    nonce: String,
+    seq: u64,
+    boot_id: String,
+}
+
+#[derive(Serialize)]
+struct AuthInfoPlain {
+    device_name: String,
+    device_id: String,
+    http_port: u16,
+    lan_ips: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_url: Option<String>,
+    latest_seq: u64,
+    boot_id: String,
+    challenge_nonce: String,
+    server_ts: u64,
+}
+
+#[derive(Serialize)]
+struct AuthOkResponse {
+    status: String,
+    v: u8,
+    auth: bool,
+    encrypted_info: String,
+}
+
+#[derive(Serialize)]
+struct PingLanResponse {
+    status: String,
+    v: u8,
+    device_name: String,
+    device_id: String,
+    http_port: u16,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64;
-    if now_ms.abs_diff(payload.timestamp) <= 300_000 {
-        Some(payload)
-    } else {
-        None
-    }
+        .as_millis() as u64
 }
 
-fn extract_auth_cipher_from_request(request: &Request) -> Option<String> {
+fn verify_auth_cipher(
+    cipher_b64: &str,
+    secret_key: &str,
+    endpoint_aad: &[u8],
+    nonce_cache: &NonceCache,
+) -> Option<AuthChallengePayload> {
+    if cipher_b64.trim().is_empty() || secret_key.trim().is_empty() {
+        return None;
+    }
+    let decrypted = crate::crypto::decrypt_with_domain(
+        cipher_b64.trim(),
+        secret_key.trim(),
+        crate::crypto::DOMAIN_AUTH,
+        endpoint_aad,
+    )
+    .ok()?;
+    let payload: AuthChallengePayload = serde_json::from_str(&decrypted).ok()?;
+    if now_epoch_ms().abs_diff(payload.ts) > AUTH_TIME_WINDOW_MS {
+        return None;
+    }
+    if !nonce_cache.check_and_insert(&payload.nonce) {
+        return None;
+    }
+    Some(payload)
+}
+
+fn extract_header(request: &Request, name: &'static str) -> Option<String> {
     for header in request.headers() {
-        if header.field.equiv("X-Auth-Cipher") {
+        if header.field.equiv(name) {
             let val = header.value.as_str().trim();
             if !val.is_empty() {
                 return Some(val.to_string());
@@ -346,34 +473,96 @@ fn extract_auth_cipher_from_request(request: &Request) -> Option<String> {
     None
 }
 
-#[derive(Serialize)]
-struct StatusResponse {
-    status: String,
-    auth: Option<bool>,
-    device_name: Option<String>,
-    device_id: Option<String>,
-    message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_url: Option<String>,
+fn parse_last_seq(request: &Request) -> u64 {
+    if let Some(q) = request.url().split('?').nth(1) {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "last_seq" {
+                    if let Ok(n) = v.parse::<u64>() {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id_hdr) = extract_header(request, "Last-Event-ID") {
+        if let Ok(n) = id_hdr.parse::<u64>() {
+            return n;
+        }
+    }
+    0
+}
+
+#[derive(Clone)]
+struct BufferedClip {
+    seq: u64,
+    sender_id: String,
+    text: String,
+    created_at: Instant,
+}
+
+#[derive(Clone)]
+enum SseEvent {
+    KeepAlive,
+    Clip { seq: u64, frame: String },
 }
 
 #[derive(Clone)]
 pub struct Broadcaster {
-    clients: Arc<Mutex<Vec<Sender<String>>>>,
-    peers: Arc<RwLock<Vec<ClientPeer>>>,
-    pin_code: Arc<RwLock<String>>,
+    clients: Arc<Mutex<Vec<SyncSender<SseEvent>>>>,
+    replay_buffer: Arc<Mutex<VecDeque<BufferedClip>>>,
+    seq_counter: Arc<AtomicU64>,
+    secret_key: Arc<RwLock<String>>,
+    nonce_cache: NonceCache,
     device_id: String,
+    boot_id: String,
 }
 
 impl Broadcaster {
+    pub fn new(secret_key: Arc<RwLock<String>>, device_id: String) -> Self {
+        let broadcaster = Self {
+            clients: Arc::new(Mutex::new(Vec::new())),
+            replay_buffer: Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_BUFFER_CAPACITY))),
+            seq_counter: Arc::new(AtomicU64::new(0)),
+            secret_key,
+            nonce_cache: NonceCache::new(),
+            device_id,
+            boot_id: crate::crypto::generate_nonce(),
+        };
+
+        let clients_clone = broadcaster.clients.clone();
+        let replay_clone = broadcaster.replay_buffer.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            {
+                let mut clients = clients_clone.lock().unwrap();
+                clients.retain(|client| client.try_send(SseEvent::KeepAlive).is_ok());
+            }
+            // 定期清理已超过 5 分钟的明文重放缓存，避免敏感文本长期驻留内存
+            {
+                let now = Instant::now();
+                let mut buf = replay_clone.lock().unwrap();
+                buf.retain(|item| now.duration_since(item.created_at).as_secs() <= REPLAY_MAX_AGE_SECS);
+            }
+        });
+
+        broadcaster
+    }
+
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
 
-    pub fn has_active_clients(&self) -> bool {
-        let mut clients = self.clients.lock().unwrap();
-        clients.retain(|client| client.send(": keepalive\n\n".to_string()).is_ok());
-        !clients.is_empty()
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    pub fn nonce_cache(&self) -> NonceCache {
+        self.nonce_cache.clone()
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.seq_counter.load(Ordering::SeqCst)
     }
 
     pub fn active_client_count(&self) -> usize {
@@ -381,200 +570,108 @@ impl Broadcaster {
         clients.len()
     }
 
-    pub fn new(pin_code: Arc<RwLock<String>>, device_id: String) -> Self {
-        let broadcaster = Self {
-            clients: Arc::new(Mutex::new(Vec::new())),
-            peers: Arc::new(RwLock::new(Vec::new())),
-            pin_code,
-            device_id,
+    fn format_sse_frame(&self, seq: u64, sender_id: &str, text: &str, key: &str) -> Option<String> {
+        let inner = SseInnerPayload {
+            text: text.to_string(),
+            ts: now_epoch_ms(),
+            nonce: crate::crypto::generate_nonce(),
+            seq,
+            boot_id: self.boot_id.clone(),
         };
-
-        let peers_clone = broadcaster.peers.clone();
-        let clients_clone = broadcaster.clients.clone();
-        std::thread::spawn(move || loop {
-            // 每 15 秒下发一次 SSE 保活帧，配合手机端 25 秒读超时实现快速断线感知
-            std::thread::sleep(Duration::from_secs(15));
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
-            {
-                let mut peers = peers_clone.write().unwrap();
-                peers.retain(|p| now.saturating_sub(p.last_seen) < 600);
-            }
-            {
-                let mut clients = clients_clone.lock().unwrap();
-                clients.retain(|client| client.send(": keepalive\n\n".to_string()).is_ok());
-            }
-        });
-
-        broadcaster
-    }
-
-    pub fn register_peer(&self, ip: String, port: u16, device_id: String, device_name: String, is_proxied: bool) {
-        if is_proxied {
-            return;
-        }
-        if !ip.starts_with("127.") {
-            crate::config::update_persisted_phone_ip(&ip);
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mut peers = self.peers.write().unwrap();
-        if let Some(existing) = peers.iter_mut().find(|p| p.ip == ip) {
-            existing.last_seen = now;
-            existing.port = port;
-            if !device_id.is_empty() {
-                existing.device_id = device_id;
-            }
-            if !device_name.is_empty() {
-                existing.device_name = device_name;
-            }
-        } else {
-            peers.push(ClientPeer {
-                ip,
-                port,
-                device_id,
-                device_name,
-                last_seen: now,
-            });
-        }
+        let inner_json = serde_json::to_string(&inner).ok()?;
+        let aad = crate::crypto::sse_clip_aad(sender_id, seq);
+        let encrypted =
+            crate::crypto::encrypt_with_domain(&inner_json, key, crate::crypto::DOMAIN_CLIP, &aad)
+                .ok()?;
+        let envelope = serde_json::json!({
+            "v": 2,
+            "type": "CLIP_SYNC",
+            "seq": seq,
+            "boot_id": self.boot_id,
+            "sender_id": sender_id,
+            "encrypted": encrypted,
+        })
+        .to_string();
+        Some(format!("id: {}\ndata: {}\n\n", seq, envelope))
     }
 
     pub fn broadcast_text(&self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
-        let current_pin = self.pin_code.read().unwrap().clone();
-        if let Ok(encrypted) = crate::crypto::encrypt(text, &current_pin) {
-            let hash = crate::crypto::compute_hash(text);
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut buf = self.replay_buffer.lock().unwrap();
+            if buf.len() >= REPLAY_BUFFER_CAPACITY {
+                buf.pop_front();
+            }
+            buf.push_back(BufferedClip {
+                seq,
+                sender_id: self.device_id.clone(),
+                text: text.to_string(),
+                created_at: Instant::now(),
+            });
+        }
 
-            let payload = serde_json::json!({
-                "type": "CLIP_SYNC",
-                "encrypted": encrypted,
-                "hash": hash,
-                "sender_id": self.device_id,
-                "timestamp": now_ms
+        let current_key = self.secret_key.read().unwrap().clone();
+        if let Some(frame) = self.format_sse_frame(seq, &self.device_id, text, &current_key) {
+            let mut clients = self.clients.lock().unwrap();
+            clients.retain(|client| {
+                client
+                    .try_send(SseEvent::Clip {
+                        seq,
+                        frame: frame.clone(),
+                    })
+                    .is_ok()
+            });
+        }
+    }
+
+    fn missed_frames_since(&self, last_seq: u64, key: &str) -> Vec<(u64, String)> {
+        if last_seq == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let snapshot: Vec<BufferedClip> = {
+            let buf = self.replay_buffer.lock().unwrap();
+            buf.iter()
+                .filter(|item| {
+                    item.seq > last_seq
+                        && now.duration_since(item.created_at).as_secs() <= REPLAY_MAX_AGE_SECS
+                })
+                .cloned()
+                .collect()
+        };
+        snapshot
+            .into_iter()
+            .filter_map(|item| {
+                self.format_sse_frame(item.seq, &item.sender_id, &item.text, key)
+                    .map(|f| (item.seq, f))
             })
-            .to_string();
-
-            // 1. 毫秒级优先推送到所有活跃的 SSE 长连接（手机端直达通道）
-            let msg = format!("data: {}\n\n", payload);
-            {
-                let mut clients = self.clients.lock().unwrap();
-                clients.retain(|client| client.send(msg.clone()).is_ok());
-            }
-
-            // 2. 异步向局域网已鉴权的对等节点做 HTTP POST 兜底通知
-            let peers: Vec<ClientPeer> = self.peers.read().unwrap().clone();
-            if !peers.is_empty() {
-                std::thread::spawn(move || {
-                    for peer in peers {
-                        let ip = peer.ip.clone();
-                        let port = peer.port;
-                        let payload_clone = payload.clone();
-                        let _ = send_raw_http_post(&ip, port, "/sync", &payload_clone);
-                    }
-                });
-            }
-        }
+            .collect()
     }
 
-    pub fn disconnect_all(&self) {
-        let mut clients = self.clients.lock().unwrap();
-        clients.clear();
-        let mut peers = self.peers.write().unwrap();
-        peers.clear();
-    }
-}
-
-fn send_raw_http_post(ip: &str, port: u16, path: &str, json_body: &str) -> bool {
-    let addr_str = format!("{}:{}", ip, port);
-    let socket_addr: SocketAddr = match addr_str.parse() {
-        Ok(addr) => addr,
-        Err(_) => return false,
-    };
-
-    if let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_millis(1200)) {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
-        let body_bytes = json_body.as_bytes();
-        let request = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            path, ip, port, body_bytes.len()
-        );
-        if stream.write_all(request.as_bytes()).is_ok() && stream.write_all(body_bytes).is_ok() {
-            let _ = stream.flush();
-            let mut buf = [0u8; 128];
-            let _ = stream.read(&mut buf);
-            return true;
+    pub fn disconnect_all_and_purge(&self) {
+        {
+            let mut clients = self.clients.lock().unwrap();
+            clients.clear();
         }
-    }
-    false
-}
-
-fn start_phone_wake_daemon(http_port: u16, device_id: String, device_name: String, broadcaster: Broadcaster) {
-    std::thread::spawn(move || {
-        // 开机初始密集唤醒阶段：前 15 秒每 3 秒单播一次，迅速叫醒手机
-        for _ in 0..5 {
-            send_wakeup_to_saved_phone(http_port, &device_id, &device_name);
-            std::thread::sleep(Duration::from_secs(3));
+        {
+            let mut buf = self.replay_buffer.lock().unwrap();
+            buf.clear();
         }
-
-        // 动态自适应阶段：若当前无活跃 SSE 连接（如手机刚离开局域网或正返回局域网），每 8 秒探测唤醒一次；
-        // 若手机已稳定连接，则每 45 秒低频探测一次
-        loop {
-            let sleep_secs = if broadcaster.has_active_clients() { 45 } else { 8 };
-            std::thread::sleep(Duration::from_secs(sleep_secs));
-            if !broadcaster.has_active_clients() {
-                send_wakeup_to_saved_phone(http_port, &device_id, &device_name);
-            }
-        }
-    });
-}
-
-fn send_wakeup_to_saved_phone(http_port: u16, device_id: &str, device_name: &str) {
-    let cfg = crate::config::load_or_init_config();
-    if let Some(ref phone_ip) = cfg.last_phone_ip {
-        if !phone_ip.is_empty() && !phone_ip.starts_with("127.") {
-            let lan_ips = crate::ip_util::get_local_lan_ips();
-            let main_ip = lan_ips.first().cloned().unwrap_or_else(|| "127.0.0.1".to_string());
-            let payload = serde_json::json!({
-                "type": "WAKEUP",
-                "pc_ip": main_ip,
-                "pc_port": http_port,
-                "device_id": device_id,
-                "device_name": device_name
-            })
-            .to_string();
-
-            let _ = send_raw_http_post(phone_ip, 18237, "/wakeup", &payload);
-        }
+        self.nonce_cache.clear();
     }
 }
 
 pub fn start_http_server(
     port: u16,
-    pin_code: Arc<RwLock<String>>,
+    secret_key: Arc<RwLock<String>>,
     device_name: String,
     remote_url: Option<String>,
     broadcaster: Broadcaster,
     on_text_received: Arc<dyn Fn(String, String) + Send + Sync + 'static>,
 ) {
-    start_phone_wake_daemon(
-        port,
-        broadcaster.device_id().to_string(),
-        device_name.clone(),
-        broadcaster.clone(),
-    );
-
     let rate_limiter = AuthRateLimiter::new();
     let active_sse_threads = Arc::new(AtomicUsize::new(0));
 
@@ -588,10 +685,10 @@ pub fn start_http_server(
             }
         };
 
-        let pool = Arc::new(WorkerPool::new(16));
+        let pool = Arc::new(WorkerPool::new(16, WORKER_QUEUE_CAPACITY));
 
         for request in server.incoming_requests() {
-            let pin_code_clone = pin_code.clone();
+            let secret_key_clone = secret_key.clone();
             let device_name_clone = device_name.clone();
             let remote_url_clone = remote_url.clone();
             let broadcaster_clone = broadcaster.clone();
@@ -601,28 +698,29 @@ pub fn start_http_server(
 
             let req_path = request.url().split('?').next().unwrap_or("");
             if req_path == "/events" && *request.method() == Method::Get {
-                // 先在受限线程池中执行前置限流与鉴权，杜绝公网高频 /events 无限 spawn 线程 DoS
                 let (pre_ip, _) = extract_client_info(&request);
                 if let Some(retry_after) = limiter_clone.check_locked_only(&pre_ip) {
-                    let cors = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
-                    let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
-                    respond_rate_limited(request, retry_after, cors, ct);
+                    respond_rate_limited(request, retry_after);
                     continue;
                 }
-                pool.execute(move || {
+                let queued = pool.try_execute(move || {
                     handle_events_request(
                         request,
-                        pin_code_clone,
+                        secret_key_clone,
                         broadcaster_clone,
                         limiter_clone,
                         sse_counter_clone,
                     );
                 });
+                if !queued {
+                    // 队列已满，直接丢弃保护服务不被 OOM
+                }
             } else {
-                pool.execute(move || {
+                let _ = pool.try_execute(move || {
                     handle_client_request(
                         request,
-                        pin_code_clone,
+                        port,
+                        secret_key_clone,
                         device_name_clone,
                         remote_url_clone,
                         broadcaster_clone,
@@ -637,173 +735,140 @@ pub fn start_http_server(
 
 fn handle_events_request(
     request: Request,
-    pin_code: Arc<RwLock<String>>,
+    secret_key: Arc<RwLock<String>>,
     broadcaster: Broadcaster,
     rate_limiter: AuthRateLimiter,
     active_sse_threads: Arc<AtomicUsize>,
 ) {
-    let cors_header = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
-    let content_type = Header::from_bytes(
-        &b"Content-Type"[..],
-        &b"application/json; charset=utf-8"[..],
-    )
-    .unwrap();
-
-    let (client_ip, is_proxied) = extract_client_info(&request);
+    let (client_ip, _) = extract_client_info(&request);
     let guard = match rate_limiter.begin_attempt(&client_ip) {
         Ok(g) => g,
         Err(RateLimitCheck::Locked(secs)) => {
-            respond_rate_limited(request, secs, cors_header, content_type);
+            respond_rate_limited(request, secs);
             return;
         }
         Err(RateLimitCheck::TooManyConcurrent) => {
-            respond_rate_limited(request, 5, cors_header, content_type);
+            respond_rate_limited(request, 5);
             return;
         }
     };
 
-    let current_pin = pin_code.read().unwrap().clone();
-    let auth_cipher = extract_auth_cipher_from_request(&request).unwrap_or_default();
-    let verified_payload = verify_auth_cipher(&auth_cipher, &current_pin);
+    let current_key = secret_key.read().unwrap().clone();
+    let auth_cipher = extract_header(&request, "X-Auth-Cipher").unwrap_or_default();
+    let nonce_cache = broadcaster.nonce_cache();
+    let verified = verify_auth_cipher(
+        &auth_cipher,
+        &current_key,
+        crate::crypto::AAD_AUTH_EVENTS,
+        &nonce_cache,
+    );
 
-    if verified_payload.is_none() {
+    if verified.is_none() {
         if let Some(retry_after) = guard.mark_failure() {
-            respond_rate_limited(request, retry_after, cors_header, content_type);
+            respond_rate_limited(request, retry_after);
             return;
         }
-        let resp_data = serde_json::to_string(&StatusResponse {
-            status: "error".to_string(),
-            auth: Some(false),
-            device_name: None,
-            device_id: None,
-            message: Some("pin_mismatch".to_string()),
-            remote_url: None,
-        })
-        .unwrap();
-        let resp = Response::from_string(resp_data)
-            .with_status_code(StatusCode(403))
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(
+            r#"{"status":"error","v":2,"auth":false,"message":"key_mismatch"}"#.to_string(),
+            403,
+        ));
         return;
     }
 
     guard.mark_success();
 
-    // 限制同时活跃的 SSE 线程上限，防止连接泄漏耗尽系统线程
     let prev = active_sse_threads.fetch_add(1, Ordering::SeqCst);
     if prev >= MAX_ACTIVE_SSE_CLIENTS {
         active_sse_threads.fetch_sub(1, Ordering::SeqCst);
-        let resp = Response::from_string(r#"{"status":"error","message":"too_many_sse_clients"}"#)
-            .with_status_code(StatusCode(503))
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(
+            r#"{"status":"error","v":2,"message":"too_many_sse_clients"}"#.to_string(),
+            503,
+        ));
         return;
     }
     let slot_guard = SseSlotGuard {
         counter: active_sse_threads,
     };
 
-    let payload = verified_payload.unwrap();
-    broadcaster.register_peer(
-        client_ip,
-        payload.client_port.unwrap_or(18237),
-        payload.device_id.unwrap_or_else(|| "android_phone".to_string()),
-        payload.device_name.unwrap_or_else(|| "安卓手机".to_string()),
-        is_proxied,
-    );
+    let last_seq = parse_last_seq(&request);
 
-    // 鉴权彻底通过后才 spawn 独立长连接写线程，立即释放工作线程池槽位
-    let spawn_res = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("crossclip-sse".to_string())
         .spawn(move || {
             let _slot = slot_guard;
-            let (tx, rx) = channel::<String>();
+            let (tx, rx) = sync_channel::<SseEvent>(SSE_CHANNEL_CAPACITY);
+            // 先订阅实时流，再读取补发缓冲，消除注册间隙丢消息窗口
             {
                 let mut clients = broadcaster.clients.lock().unwrap();
                 clients.push(tx);
             }
+            let missed_frames = broadcaster.missed_frames_since(last_seq, &current_key);
+            let max_missed_seq = missed_frames.last().map(|(s, _)| *s).unwrap_or(last_seq);
 
             let mut writer = request.into_writer();
-            let response_line = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-            if writer.write_all(response_line.as_bytes()).is_err() {
+            let response_line = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store, no-transform\r\nX-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
+            if writer.write_all(response_line.as_bytes()).is_err() || writer.flush().is_err() {
                 return;
             }
-            let _ = writer.flush();
+            if writer.write_all(b": connected\n\n").is_err() || writer.flush().is_err() {
+                return;
+            }
 
-            let _ = writer.write_all(b": connected\n\n");
-            let _ = writer.flush();
-
-            while let Ok(msg) = rx.recv() {
-                if writer.write_all(msg.as_bytes()).is_err() {
-                    break;
+            for (_, frame) in missed_frames {
+                if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                    return;
                 }
-                if writer.flush().is_err() {
-                    break;
+            }
+
+            while let Ok(evt) = rx.recv() {
+                match evt {
+                    SseEvent::KeepAlive => {
+                        if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                    SseEvent::Clip { seq, frame } => {
+                        if seq <= max_missed_seq {
+                            continue;
+                        }
+                        if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
-    if spawn_res.is_err() {
-        // spawn 失败时 slot_guard 会在作用域结束自动回收计数
-    }
 }
 
 fn handle_client_request(
     mut request: Request,
-    pin_code: Arc<RwLock<String>>,
+    http_port: u16,
+    secret_key: Arc<RwLock<String>>,
     device_name: String,
     remote_url: Option<String>,
     broadcaster: Broadcaster,
     rate_limiter: AuthRateLimiter,
     on_text_received: Arc<dyn Fn(String, String) + Send + Sync + 'static>,
 ) {
-    let cors_header = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
-    let cors_headers_allow = Header::from_bytes(
-        &b"Access-Control-Allow-Headers"[..],
-        &b"Content-Type, Accept, Authorization, X-Auth-Cipher"[..],
-    )
-    .unwrap();
-    let content_type = Header::from_bytes(
-        &b"Content-Type"[..],
-        &b"application/json; charset=utf-8"[..],
-    )
-    .unwrap();
-
     let (client_ip, is_proxied) = extract_client_info(&request);
-
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
     let method = request.method().clone();
 
-    if method == Method::Options {
-        let resp = Response::empty(StatusCode(200))
-            .with_header(cors_header)
-            .with_header(cors_headers_allow);
-        let _ = request.respond(resp);
-        return;
-    }
-
     if path == "/ping" && method == Method::Get {
-        // 公网经 Cloudflare 隧道访问时隐藏主机名与设备指纹，仅返回最小健康探针
         let resp_data = if is_proxied {
-            r#"{"status":"ok"}"#.to_string()
+            r#"{"status":"ok","v":2}"#.to_string()
         } else {
-            serde_json::to_string(&StatusResponse {
+            serde_json::to_string(&PingLanResponse {
                 status: "ok".to_string(),
-                auth: None,
-                device_name: Some(device_name),
-                device_id: Some(broadcaster.device_id().to_string()),
-                message: None,
-                remote_url: None,
+                v: 2,
+                device_name,
+                device_id: broadcaster.device_id().to_string(),
+                http_port,
             })
             .unwrap()
         };
-
-        let resp = Response::from_string(resp_data)
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(resp_data, 200));
         return;
     }
 
@@ -811,57 +876,59 @@ fn handle_client_request(
         let guard = match rate_limiter.begin_attempt(&client_ip) {
             Ok(g) => g,
             Err(RateLimitCheck::Locked(secs)) => {
-                respond_rate_limited(request, secs, cors_header, content_type);
+                respond_rate_limited(request, secs);
                 return;
             }
             Err(RateLimitCheck::TooManyConcurrent) => {
-                respond_rate_limited(request, 5, cors_header, content_type);
+                respond_rate_limited(request, 5);
                 return;
             }
         };
-        let body = match read_limited_body(&mut request) {
+        let body = match read_limited_body(&mut request, MAX_AUTH_BODY_BYTES) {
             Ok(b) => b,
             Err(BodyReadError::TooLarge) => {
-                guard.release_neutral();
-                respond_payload_too_large(request, cors_header, content_type);
+                let _ = guard.mark_failure();
+                respond_payload_too_large(request);
                 return;
             }
             Err(BodyReadError::IoOrEncoding) => {
-                guard.release_neutral();
-                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
-                    .with_status_code(StatusCode(400))
-                    .with_header(cors_header)
-                    .with_header(content_type);
-                let _ = request.respond(resp);
+                let _ = guard.mark_failure();
+                let _ = request.respond(json_response(
+                    r#"{"status":"error","v":2,"message":"bad_request"}"#.to_string(),
+                    400,
+                ));
                 return;
             }
         };
-        if let Ok(req) = serde_json::from_str::<AuthRequest>(&body) {
-            let current_pin = pin_code.read().unwrap().clone();
-            if let Some(ref cipher) = req.auth_cipher {
-                if let Some(payload) = verify_auth_cipher(cipher, &current_pin) {
-                    guard.mark_success();
-                    let port = payload.client_port.unwrap_or(18237);
-                    let dev_id = payload.device_id.unwrap_or_default();
-                    let dev_name = payload.device_name.unwrap_or_default();
-                    broadcaster.register_peer(client_ip, port, dev_id, dev_name, is_proxied);
-                    let resp = Response::from_string(r#"{"status":"ok"}"#)
-                        .with_header(cors_header)
-                        .with_header(content_type);
-                    let _ = request.respond(resp);
-                    return;
-                }
+        let current_key = secret_key.read().unwrap().clone();
+        let nonce_cache = broadcaster.nonce_cache();
+        let cipher_opt = serde_json::from_str::<AuthRequest>(&body)
+            .ok()
+            .and_then(|r| r.auth_cipher)
+            .or_else(|| extract_header(&request, "X-Auth-Cipher"));
+
+        if let Some(cipher) = cipher_opt {
+            if verify_auth_cipher(
+                &cipher,
+                &current_key,
+                crate::crypto::AAD_AUTH_HEARTBEAT,
+                &nonce_cache,
+            )
+            .is_some()
+            {
+                guard.mark_success();
+                let _ = request.respond(json_response(r#"{"status":"ok","v":2}"#.to_string(), 200));
+                return;
             }
         }
         if let Some(retry_after) = guard.mark_failure() {
-            respond_rate_limited(request, retry_after, cors_header, content_type);
+            respond_rate_limited(request, retry_after);
             return;
         }
-        let resp = Response::from_string(r#"{"status":"error","message":"pin_mismatch"}"#)
-            .with_status_code(StatusCode(403))
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(
+            r#"{"status":"error","v":2,"message":"key_mismatch"}"#.to_string(),
+            403,
+        ));
         return;
     }
 
@@ -869,81 +936,89 @@ fn handle_client_request(
         let guard = match rate_limiter.begin_attempt(&client_ip) {
             Ok(g) => g,
             Err(RateLimitCheck::Locked(secs)) => {
-                respond_rate_limited(request, secs, cors_header, content_type);
+                respond_rate_limited(request, secs);
                 return;
             }
             Err(RateLimitCheck::TooManyConcurrent) => {
-                respond_rate_limited(request, 5, cors_header, content_type);
+                respond_rate_limited(request, 5);
                 return;
             }
         };
-        let body = match read_limited_body(&mut request) {
+        let body = match read_limited_body(&mut request, MAX_AUTH_BODY_BYTES) {
             Ok(b) => b,
             Err(BodyReadError::TooLarge) => {
-                guard.release_neutral();
-                respond_payload_too_large(request, cors_header, content_type);
+                let _ = guard.mark_failure();
+                respond_payload_too_large(request);
                 return;
             }
             Err(BodyReadError::IoOrEncoding) => {
-                guard.release_neutral();
-                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
-                    .with_status_code(StatusCode(400))
-                    .with_header(cors_header)
-                    .with_header(content_type);
-                let _ = request.respond(resp);
+                let _ = guard.mark_failure();
+                let _ = request.respond(json_response(
+                    r#"{"status":"error","v":2,"message":"bad_request"}"#.to_string(),
+                    400,
+                ));
                 return;
             }
         };
-        let auth_req: Result<AuthRequest, _> = serde_json::from_str(&body);
-        let current_pin = pin_code.read().unwrap().clone();
+        let current_key = secret_key.read().unwrap().clone();
+        let nonce_cache = broadcaster.nonce_cache();
+        let cipher_opt = serde_json::from_str::<AuthRequest>(&body)
+            .ok()
+            .and_then(|r| r.auth_cipher)
+            .or_else(|| extract_header(&request, "X-Auth-Cipher"));
 
-        let mut verified: Option<AuthChallengePayload> = None;
-        if let Ok(req) = auth_req {
-            if let Some(ref cipher) = req.auth_cipher {
-                verified = verify_auth_cipher(cipher, &current_pin);
+        if let Some(cipher) = cipher_opt {
+            if let Some(challenge) = verify_auth_cipher(
+                &cipher,
+                &current_key,
+                crate::crypto::AAD_AUTH_HANDSHAKE,
+                &nonce_cache,
+            ) {
+                guard.mark_success();
+                let info = AuthInfoPlain {
+                    device_name,
+                    device_id: broadcaster.device_id().to_string(),
+                    http_port,
+                    lan_ips: crate::ip_util::get_local_lan_ips(),
+                    remote_url,
+                    latest_seq: broadcaster.latest_seq(),
+                    boot_id: broadcaster.boot_id().to_string(),
+                    challenge_nonce: challenge.nonce,
+                    server_ts: now_epoch_ms(),
+                };
+                if let Ok(info_json) = serde_json::to_string(&info) {
+                    if let Ok(encrypted_info) = crate::crypto::encrypt_with_domain(
+                        &info_json,
+                        &current_key,
+                        crate::crypto::DOMAIN_RESP,
+                        crate::crypto::AAD_RESP,
+                    ) {
+                        let resp_data = serde_json::to_string(&AuthOkResponse {
+                            status: "ok".to_string(),
+                            v: 2,
+                            auth: true,
+                            encrypted_info,
+                        })
+                        .unwrap();
+                        let _ = request.respond(json_response(resp_data, 200));
+                        return;
+                    }
+                }
+                let _ = request.respond(json_response(
+                    r#"{"status":"error","v":2,"message":"internal_encrypt_error"}"#.to_string(),
+                    500,
+                ));
+                return;
             }
         }
-
-        if let Some(payload) = verified {
-            guard.mark_success();
-            let client_port = payload.client_port.unwrap_or(18237);
-            let dev_id = payload.device_id.unwrap_or_else(|| "android_phone".to_string());
-            let dev_name = payload.device_name.unwrap_or_else(|| "安卓手机".to_string());
-            broadcaster.register_peer(client_ip, client_port, dev_id, dev_name, is_proxied);
-
-            let resp_data = serde_json::to_string(&StatusResponse {
-                status: "ok".to_string(),
-                auth: Some(true),
-                device_name: Some(device_name),
-                device_id: Some(broadcaster.device_id().to_string()),
-                message: None,
-                remote_url,
-            })
-            .unwrap();
-            let resp = Response::from_string(resp_data)
-                .with_header(cors_header)
-                .with_header(content_type);
-            let _ = request.respond(resp);
-            return;
-        }
         if let Some(retry_after) = guard.mark_failure() {
-            respond_rate_limited(request, retry_after, cors_header, content_type);
+            respond_rate_limited(request, retry_after);
             return;
         }
-        let resp_data = serde_json::to_string(&StatusResponse {
-            status: "error".to_string(),
-            auth: Some(false),
-            device_name: None,
-            device_id: None,
-            message: Some("pin_mismatch".to_string()),
-            remote_url: None,
-        })
-        .unwrap();
-        let resp = Response::from_string(resp_data)
-            .with_status_code(StatusCode(403))
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(
+            r#"{"status":"error","v":2,"auth":false,"message":"key_mismatch"}"#.to_string(),
+            403,
+        ));
         return;
     }
 
@@ -951,72 +1026,135 @@ fn handle_client_request(
         let guard = match rate_limiter.begin_attempt(&client_ip) {
             Ok(g) => g,
             Err(RateLimitCheck::Locked(secs)) => {
-                respond_rate_limited(request, secs, cors_header, content_type);
+                respond_rate_limited(request, secs);
                 return;
             }
             Err(RateLimitCheck::TooManyConcurrent) => {
-                respond_rate_limited(request, 5, cors_header, content_type);
+                respond_rate_limited(request, 5);
                 return;
             }
         };
-        let body = match read_limited_body(&mut request) {
+        let body = match read_limited_body(&mut request, MAX_SYNC_BODY_BYTES) {
             Ok(b) => b,
             Err(BodyReadError::TooLarge) => {
-                guard.release_neutral();
-                respond_payload_too_large(request, cors_header, content_type);
+                let _ = guard.mark_failure();
+                respond_payload_too_large(request);
                 return;
             }
             Err(BodyReadError::IoOrEncoding) => {
-                guard.release_neutral();
-                let resp = Response::from_string(r#"{"status":"error","message":"bad_request"}"#)
-                    .with_status_code(StatusCode(400))
-                    .with_header(cors_header)
-                    .with_header(content_type);
-                let _ = request.respond(resp);
+                let _ = guard.mark_failure();
+                let _ = request.respond(json_response(
+                    r#"{"status":"error","v":2,"message":"bad_request"}"#.to_string(),
+                    400,
+                ));
                 return;
             }
         };
         if let Ok(sync_req) = serde_json::from_str::<SyncRequest>(&body) {
-            let current_pin = pin_code.read().unwrap().clone();
-            if let Ok(decrypted) = crate::crypto::decrypt(&sync_req.encrypted, &current_pin) {
-                if crate::crypto::compute_hash(&decrypted) == sync_req.hash {
-                    guard.mark_success();
-                    broadcaster.register_peer(
-                        client_ip,
-                        18237,
-                        "android_phone".to_string(),
-                        "安卓手机".to_string(),
-                        is_proxied,
-                    );
-
-                    crate::clipboard::set_clipboard_text(&decrypted);
-
-                    let sender = sync_req.sender_id.unwrap_or_else(|| "手机端".to_string());
-                    on_text_received(decrypted, sender);
-
-                    let resp = Response::from_string(r#"{"status":"ok","message":"synced"}"#)
-                        .with_header(cors_header)
-                        .with_header(content_type);
-                    let _ = request.respond(resp);
-                    return;
+            let sender = sync_req.sender_id.trim();
+            if sync_req.v == 2 && !sender.is_empty() && !sync_req.encrypted.trim().is_empty() {
+                let current_key = secret_key.read().unwrap().clone();
+                let aad = crate::crypto::clip_aad(sender);
+                if let Ok(decrypted_json) = crate::crypto::decrypt_with_domain(
+                    &sync_req.encrypted,
+                    &current_key,
+                    crate::crypto::DOMAIN_CLIP,
+                    &aad,
+                ) {
+                    if let Ok(inner) = serde_json::from_str::<ClipInnerPayload>(&decrypted_json) {
+                        let nonce_cache = broadcaster.nonce_cache();
+                        if now_epoch_ms().abs_diff(inner.ts) <= AUTH_TIME_WINDOW_MS
+                            && nonce_cache.check_and_insert(&inner.nonce)
+                        {
+                            guard.mark_success();
+                            crate::clipboard::set_clipboard_text(&inner.text);
+                            on_text_received(inner.text, sender.to_string());
+                            let _ = request.respond(json_response(
+                                r#"{"status":"ok","v":2,"message":"synced"}"#.to_string(),
+                                200,
+                            ));
+                            return;
+                        }
+                    }
                 }
             }
         }
-
         if let Some(retry_after) = guard.mark_failure() {
-            respond_rate_limited(request, retry_after, cors_header, content_type);
+            respond_rate_limited(request, retry_after);
             return;
         }
-        let resp = Response::from_string(r#"{"status":"error","message":"invalid_payload"}"#)
-            .with_status_code(StatusCode(400))
-            .with_header(cors_header)
-            .with_header(content_type);
-        let _ = request.respond(resp);
+        let _ = request.respond(json_response(
+            r#"{"status":"error","v":2,"message":"invalid_or_replayed_payload"}"#.to_string(),
+            403,
+        ));
         return;
     }
 
-    let resp = Response::from_string("404 Not Found")
-        .with_status_code(StatusCode(404))
-        .with_header(cors_header);
-    let _ = request.respond(resp);
+    let _ = request.respond(json_response(
+        r#"{"status":"error","v":2,"message":"not_found"}"#.to_string(),
+        404,
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonce_cache_blocks_replay_and_fails_closed() {
+        let cache = NonceCache::new();
+        let n = crate::crypto::generate_nonce();
+        assert!(cache.check_and_insert(&n));
+        assert!(!cache.check_and_insert(&n));
+        assert!(!cache.check_and_insert("too_short"));
+        cache.clear();
+        assert!(cache.check_and_insert(&n));
+    }
+
+    #[test]
+    fn verify_auth_cipher_blocks_cross_endpoint_and_replay() {
+        let key = crate::crypto::generate_master_key();
+        let cache = NonceCache::new();
+        let payload = serde_json::json!({
+            "ts": now_epoch_ms(),
+            "nonce": crate::crypto::generate_nonce(),
+            "device_id": "android_test",
+            "device_name": "Pixel"
+        })
+        .to_string();
+        let cipher = crate::crypto::encrypt_with_domain(
+            &payload,
+            &key,
+            crate::crypto::DOMAIN_AUTH,
+            crate::crypto::AAD_AUTH_HEARTBEAT,
+        )
+        .unwrap();
+
+        // /heartbeat 令牌不可跨端点重放到 /events 或 /auth
+        assert!(verify_auth_cipher(&cipher, &key, crate::crypto::AAD_AUTH_EVENTS, &cache).is_none());
+        assert!(verify_auth_cipher(&cipher, &key, crate::crypto::AAD_AUTH_HANDSHAKE, &cache).is_none());
+        // 正确端点一次通过
+        assert!(verify_auth_cipher(&cipher, &key, crate::crypto::AAD_AUTH_HEARTBEAT, &cache).is_some());
+        // 二次重放被拦截
+        assert!(verify_auth_cipher(&cipher, &key, crate::crypto::AAD_AUTH_HEARTBEAT, &cache).is_none());
+    }
+
+    #[test]
+    fn broadcaster_replays_missed_messages_only_when_last_seq_positive() {
+        let key = crate::crypto::generate_master_key();
+        let key_arc = Arc::new(RwLock::new(key.clone()));
+        let b = Broadcaster::new(key_arc, "win_test".to_string());
+        b.broadcast_text("first");
+        b.broadcast_text("second");
+
+        assert_eq!(b.latest_seq(), 2);
+        assert!(b.missed_frames_since(0, &key).is_empty());
+        let missed = b.missed_frames_since(1, &key);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].0, 2);
+        assert!(missed[0].1.starts_with("id: 2\ndata: "));
+
+        b.disconnect_all_and_purge();
+        assert!(b.missed_frames_since(1, &key).is_empty());
+    }
 }

@@ -6,21 +6,51 @@ import com.crossclip.app.util.DebugLogger
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.AEADBadTagException
+
+data class AuthHandshakeResult(
+    val success: Boolean,
+    val statusCode: Int, // 200=成功, 403=真密钥不匹配, 429=限流, -1=网络不可达, -2=非CrossClip响应(如Captive Portal)
+    val deviceName: String? = null,
+    val deviceId: String? = null,
+    val httpPort: Int = 18236,
+    val lanIps: List<String> = emptyList(),
+    val remoteUrl: String? = null,
+    val latestSeq: Long = 0L,
+    val bootId: String? = null
+)
 
 object HttpUploader {
     private const val TAG = "CrossClipHttp"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private const val AUTH_CLOCK_SKEW_MS = 120_000L
 
-    // 启用连接池实现公网 HTTPS/HTTP2 连接复用，并放宽超时以适应移动网络抖动
+    /** 传输层网络拦截器：在每次实际发包前强制阻断所有指向公网主机/域名的明文 HTTP，防止重定向或误配降级 */
+    internal val strictHttpsForPublicInterceptor = Interceptor { chain ->
+        val req = chain.request()
+        val url = req.url
+        if (!url.isHttps && !isPrivateLanIpv4(url.host) && url.host != "127.0.0.1") {
+            throw IOException("Blocked cleartext HTTP request to non-LAN host: ${url.host}")
+        }
+        chain.proceed(req)
+    }
+
     private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor(strictHttpsForPublicInterceptor)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
@@ -28,34 +58,59 @@ object HttpUploader {
         .retryOnConnectionFailure(true)
         .build()
 
-    /**
-     * 将用户输入的 IP、IP:Port 或域名/URL 规范化为标准 Base URL（无尾斜杠）
-     */
+    private val fastLanProbeClient = OkHttpClient.Builder()
+        .addNetworkInterceptor(strictHttpsForPublicInterceptor)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(650, TimeUnit.MILLISECONDS)
+        .readTimeout(650, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val probeExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "CrossClip-LanProbe").apply { isDaemon = true }
+    }
+
+    fun isPrivateLanIpv4(host: String): Boolean {
+        val parts = host.trim().split('.')
+        if (parts.size != 4) return false
+        val nums = parts.map { it.toIntOrNull() ?: return false }
+        if (nums.any { it !in 0..255 }) return false
+        return nums[0] == 10 ||
+            (nums[0] == 172 && nums[1] in 16..31) ||
+            (nums[0] == 192 && nums[1] == 168)
+    }
+
+    /** 专用于公网穿透地址规范化：强制 HTTPS，拒绝 http:// 明文公网降级 */
+    fun normalizeRemoteHttpsUrl(rawInput: String): String {
+        val trimmed = rawInput.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true)) return ""
+        val withScheme = if (trimmed.startsWith("https://", ignoreCase = true)) trimmed else "https://$trimmed"
+        val host = withScheme.removePrefix("https://").substringBefore('/').substringBefore(':')
+        return if (host.isBlank() || isPrivateLanIpv4(host) || host == "127.0.0.1") "" else withScheme
+    }
+
     fun normalizeBaseUrl(rawInput: String, defaultPort: Int = 18236): String {
         val trimmed = rawInput.trim().trimEnd('/')
         if (trimmed.isEmpty()) return ""
-        if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
-            return trimmed
+        if (trimmed.startsWith("https://", ignoreCase = true)) return trimmed
+        if (trimmed.startsWith("http://", ignoreCase = true)) {
+            val host = trimmed.removePrefix("http://").substringBefore('/').substringBefore(':')
+            return if (isPrivateLanIpv4(host) || host == "127.0.0.1") trimmed else ""
         }
-        val ipRegex = Regex("""^\d{1,3}(\.\d{1,3}){3}(:\d+)?$""")
-        return if (ipRegex.matches(trimmed)) {
-            if (trimmed.contains(":")) "http://$trimmed" else "http://$trimmed:$defaultPort"
+        val hostOnly = trimmed.substringBefore(':')
+        return if (isPrivateLanIpv4(hostOnly)) {
+            if (trimmed.contains(':')) "http://$trimmed" else "http://$trimmed:$defaultPort"
         } else {
-            "https://$trimmed"
+            normalizeRemoteHttpsUrl(trimmed)
         }
     }
 
-    /**
-     * 判断是否为公网穿透/HTTPS 通道
-     */
     fun isRemoteBaseUrl(baseUrl: String): Boolean {
-        val lower = baseUrl.trim().lowercase()
-        return lower.startsWith("https://")
+        return baseUrl.trim().lowercase().startsWith("https://")
     }
 
-    /**
-     * 提取用于界面紧凑展示的主机标识
-     */
     fun displayHost(baseUrl: String): String {
         return baseUrl
             .removePrefix("https://")
@@ -65,241 +120,311 @@ object HttpUploader {
     }
 
     /**
-     * 构建基于 PIN 派生密钥的 AES-256-GCM 密文挑战令牌 (带毫秒级时间戳防重放)
+     * 构建 v2 端点绑定挑战令牌，返回 (authCipher, challengeNonce)
      */
     fun buildAuthCipher(
-        pinCode: String,
+        secretKey: String,
+        endpointAad: ByteArray,
         deviceId: String = "",
-        deviceName: String = "",
-        clientPort: Int = 18237
-    ): String {
-        val nowMs = System.currentTimeMillis()
+        deviceName: String = ""
+    ): Pair<String, String> {
+        val nonce = CryptoUtil.generateNonce()
         val innerPayload = JSONObject().apply {
-            put("timestamp", nowMs)
-            put("client_port", clientPort)
+            put("ts", System.currentTimeMillis())
+            put("nonce", nonce)
             put("device_id", deviceId)
             put("device_name", deviceName)
         }.toString()
-        return CryptoUtil.encrypt(innerPayload, pinCode.trim())
+        val cipher = CryptoUtil.encryptWithDomain(
+            innerPayload,
+            secretKey.trim(),
+            CryptoUtil.DOMAIN_AUTH,
+            endpointAad
+        )
+        return cipher to nonce
     }
 
     /**
-     * 验证 PIN 码与电脑连通性（支持局域网 http:// 与公网穿透 https:// 端点）
-     * @return success, statusCode (200成功, 403密码错, 429限流锁定, -1不可达), deviceName, deviceId, remoteUrl
+     * v2 端到端加密握手：
+     * 1. 端点 AAD 绑定 POST:/auth；
+     * 2. 解密响应后强制校验 challenge_nonce 回显与 server_ts 时间窗，防止历史响应重放；
+     * 3. 精确区分 Captive Portal HTML 200（返回 -2）与真实密钥错误（返回 403）。
      */
-    fun verifyPinByUrl(
+    fun verifyAuthByUrl(
         baseUrl: String,
-        pinCode: String,
+        secretKey: String,
         deviceId: String = "",
         deviceName: String = "",
-        clientPort: Int = 18237,
-        onResult: (success: Boolean, statusCode: Int, deviceName: String?, deviceId: String?, remoteUrl: String?) -> Unit
+        onResult: (AuthHandshakeResult) -> Unit
     ) {
         val normalized = normalizeBaseUrl(baseUrl)
-        if (normalized.isEmpty() || pinCode.isBlank()) {
-            onResult(false, -1, null, null, null)
+        if (normalized.isEmpty() || !CryptoUtil.isValidMasterKey(secretKey)) {
+            onResult(AuthHandshakeResult(success = false, statusCode = -1))
             return
         }
         val url = "$normalized/auth"
-        DebugLogger.log("HTTP", "发起 PIN 码密文挑战握手: $url")
+        DebugLogger.log("HTTP", "发起 v2 密文挑战握手: $url")
 
-        val authCipher = try {
-            buildAuthCipher(pinCode, deviceId, deviceName, clientPort)
-        } catch (e: Exception) {
-            onResult(false, -1, null, null, null)
+        val (authCipher, expectedNonce) = try {
+            buildAuthCipher(secretKey, CryptoUtil.AAD_AUTH_HANDSHAKE, deviceId, deviceName)
+        } catch (_: Exception) {
+            onResult(AuthHandshakeResult(success = false, statusCode = -1))
             return
         }
 
-        val json = JSONObject().apply {
-            put("auth_cipher", authCipher)
-        }.toString()
-
-        val requestBody = json.toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder().url(url).post(requestBody).build()
+        val json = JSONObject().apply { put("auth_cipher", authCipher) }.toString()
+        val request = Request.Builder()
+            .url(url)
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.d(TAG, "连接电脑失败 ($url): ${e.message}")
-                DebugLogger.log("HTTP", "连接电脑失败 ($url): ${e.javaClass.simpleName}: ${e.message}")
-                onResult(false, -1, null, null, null)
+                Log.d(TAG, "握手连接失败 ($url): ${e.message}")
+                DebugLogger.log("HTTP", "握手连接失败 ($url): ${e.javaClass.simpleName}: ${e.message}")
+                onResult(AuthHandshakeResult(success = false, statusCode = -1))
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
-                    DebugLogger.log("HTTP", "PIN 码验证响应状态码 ($url): ${response.code}")
+                    DebugLogger.log("HTTP", "v2 握手响应状态码 ($url): ${response.code}")
                     when (response.code) {
                         200 -> {
                             val body = response.body?.string() ?: ""
                             try {
                                 val respJson = JSONObject(body)
-                                val devName = respJson.optString("device_name", "Windows 电脑")
-                                val retDevId = respJson.optString("device_id", "")
-                                val retRemote = respJson.optString("remote_url", "").trim().ifEmpty { null }
-                                DebugLogger.log("HTTP", "PIN 码验证成功，电脑名称: $devName, 设备ID: $retDevId, remoteUrl: $retRemote")
-                                onResult(true, 200, devName, retDevId, retRemote)
+                                if (respJson.optInt("v", 0) != 2 || !respJson.optBoolean("auth", false)) {
+                                    onResult(AuthHandshakeResult(success = false, statusCode = -2))
+                                    return
+                                }
+                                val encInfo = respJson.optString("encrypted_info", "")
+                                if (encInfo.isEmpty()) {
+                                    onResult(AuthHandshakeResult(success = false, statusCode = -2))
+                                    return
+                                }
+                                val plainInfoStr = CryptoUtil.decryptWithDomain(
+                                    encInfo,
+                                    secretKey,
+                                    CryptoUtil.DOMAIN_RESP,
+                                    CryptoUtil.AAD_RESP
+                                )
+                                val infoJson = JSONObject(plainInfoStr)
+                                val echoedNonce = infoJson.optString("challenge_nonce", "")
+                                val serverTs = infoJson.optLong("server_ts", 0L)
+                                if (!CryptoUtil.constantTimeEquals(expectedNonce, echoedNonce)) {
+                                    DebugLogger.log("HTTP", "拒绝 /auth 重放响应：challenge_nonce 不匹配")
+                                    onResult(AuthHandshakeResult(success = false, statusCode = -2))
+                                    return
+                                }
+                                if (kotlin.math.abs(System.currentTimeMillis() - serverTs) > AUTH_CLOCK_SKEW_MS) {
+                                    DebugLogger.log("HTTP", "拒绝 /auth 过期响应：server_ts 超出时间窗")
+                                    onResult(AuthHandshakeResult(success = false, statusCode = -2))
+                                    return
+                                }
+
+                                val devName = infoJson.optString("device_name", "Windows 电脑")
+                                val retDevId = infoJson.optString("device_id", "")
+                                val retPort = infoJson.optInt("http_port", 18236)
+                                val retRemote = normalizeRemoteHttpsUrl(infoJson.optString("remote_url", ""))
+                                    .ifEmpty { null }
+                                val latestSeq = infoJson.optLong("latest_seq", 0L)
+                                val bootId = infoJson.optString("boot_id", "").trim().ifEmpty { null }
+                                val lanList = mutableListOf<String>()
+                                val arr = infoJson.optJSONArray("lan_ips")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val ip = arr.optString(i, "").trim()
+                                        if (isPrivateLanIpv4(ip)) lanList.add(ip)
+                                    }
+                                }
+                                DebugLogger.log(
+                                    "HTTP",
+                                    "v2 握手成功: name=$devName, id=$retDevId, lanIps=$lanList, seq=$latestSeq"
+                                )
+                                onResult(
+                                    AuthHandshakeResult(
+                                        success = true,
+                                        statusCode = 200,
+                                        deviceName = devName,
+                                        deviceId = retDevId,
+                                        httpPort = retPort,
+                                        lanIps = lanList,
+                                        remoteUrl = retRemote,
+                                        latestSeq = latestSeq,
+                                        bootId = bootId
+                                    )
+                                )
+                            } catch (_: AEADBadTagException) {
+                                DebugLogger.log("HTTP", "/auth 响应 GCM 校验失败 (密钥不匹配)")
+                                onResult(AuthHandshakeResult(success = false, statusCode = 403))
+                            } catch (e: JSONException) {
+                                // 校园网/酒店 Wi-Fi 认证门户返回的 200 HTML 会触发 JSONException，绝不误判为 403
+                                DebugLogger.log("HTTP", "收到非 JSON 200 响应 (疑似网络门户劫持): ${e.message}")
+                                onResult(AuthHandshakeResult(success = false, statusCode = -2))
                             } catch (e: Exception) {
-                                onResult(true, 200, "Windows 电脑", null, null)
+                                DebugLogger.log("HTTP", "解析 /auth 响应异常: ${e.message}")
+                                onResult(AuthHandshakeResult(success = false, statusCode = -2))
                             }
                         }
-                        403 -> {
-                            Log.w(TAG, "PIN 码不匹配，电脑端拒绝配对")
-                            DebugLogger.log("HTTP", "PIN 码不匹配，电脑端拒绝配对 (403)")
-                            onResult(false, 403, null, null, null)
-                        }
-                        429 -> {
-                            Log.w(TAG, "触发电脑端防爆破限流锁定 (429)")
-                            DebugLogger.log("HTTP", "触发电脑端防爆破限流锁定 (429)")
-                            onResult(false, 429, null, null, null)
-                        }
-                        else -> onResult(false, response.code, null, null, null)
+                        403 -> onResult(AuthHandshakeResult(success = false, statusCode = 403))
+                        429 -> onResult(AuthHandshakeResult(success = false, statusCode = 429))
+                        else -> onResult(AuthHandshakeResult(success = false, statusCode = response.code))
                     }
                 }
             }
         })
     }
 
-    /**
-     * 兼容旧 IP+端口 调用入口
-     */
-    fun verifyPin(
-        pcIp: String,
-        httpPort: Int = 18236,
-        pinCode: String,
-        deviceId: String = "",
-        deviceName: String = "",
-        clientPort: Int = 18237,
-        onResult: (success: Boolean, statusCode: Int, deviceName: String?, deviceId: String?) -> Unit
-    ) {
-        val baseUrl = normalizeBaseUrl(pcIp, httpPort)
-        verifyPinByUrl(baseUrl, pinCode, deviceId, deviceName, clientPort) { ok, code, name, devId, _ ->
-            onResult(ok, code, name, devId)
-        }
-    }
-
-    /**
-     * 向电脑端发送剪贴板数据（支持局域网与公网穿透 URL）
-     */
     fun sendClipboardByUrl(
         baseUrl: String,
         text: String,
-        deviceId: String,
-        pinCode: String,
-        onResult: ((Boolean) -> Unit)? = null
+        senderId: String,
+        secretKey: String,
+        onResult: ((Boolean, Int) -> Unit)? = null
     ) {
         val normalized = normalizeBaseUrl(baseUrl)
-        if (normalized.isEmpty() || pinCode.isBlank()) {
-            onResult?.invoke(false)
+        val cleanSender = senderId.trim()
+        if (normalized.isEmpty() || cleanSender.isEmpty() || !CryptoUtil.isValidMasterKey(secretKey)) {
+            onResult?.invoke(false, -1)
             return
         }
         val url = "$normalized/sync"
-        val encryptedPayload = CryptoUtil.encrypt(text, pinCode)
-        val textHash = CryptoUtil.computeHash(text)
-        val preview = if (text.length > 20) text.take(20) + "..." else text
-        val startTime = System.currentTimeMillis()
-
-        DebugLogger.log("HTTP", "开始发送剪贴板到电脑 ($url): 长度=${text.length}, hash=$textHash, 预览=[$preview]")
-
-        val json = JSONObject().apply {
-            put("type", "CLIP_SYNC")
-            put("sender_id", deviceId)
-            put("hash", textHash)
-            put("encrypted", encryptedPayload)
-            put("timestamp", System.currentTimeMillis())
+        val innerJson = JSONObject().apply {
+            put("text", text)
+            put("ts", System.currentTimeMillis())
+            put("nonce", CryptoUtil.generateNonce())
         }.toString()
 
-        val requestBody = json.toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder().url(url).post(requestBody).build()
+        val encryptedPayload = try {
+            CryptoUtil.encryptWithDomain(
+                innerJson,
+                secretKey,
+                CryptoUtil.DOMAIN_CLIP,
+                CryptoUtil.clipAad(cleanSender)
+            )
+        } catch (e: Exception) {
+            DebugLogger.log("HTTP", "加密剪贴板载荷失败: ${e.message}")
+            onResult?.invoke(false, -1)
+            return
+        }
+
+        val envelope = JSONObject().apply {
+            put("v", 2)
+            put("sender_id", cleanSender)
+            put("encrypted", encryptedPayload)
+        }.toString()
+
+        val startTime = System.currentTimeMillis()
+        val request = Request.Builder()
+            .url(url)
+            .post(envelope.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val elapsed = System.currentTimeMillis() - startTime
-                Log.w(TAG, "发送剪贴板到电脑失败 ($url): ${e.message}")
-                DebugLogger.log("HTTP", "发送剪贴板失败 (耗时 ${elapsed}ms): ${e.javaClass.simpleName}: ${e.message}", e)
-                onResult?.invoke(false)
+                DebugLogger.log("HTTP", "发送剪贴板失败 ($url, ${elapsed}ms): ${e.message}")
+                onResult?.invoke(false, -1)
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val elapsed = System.currentTimeMillis() - startTime
                 response.use {
                     if (response.isSuccessful) {
-                        Log.i(TAG, "成功通过 HTTP 将剪贴板同步至电脑 ($url)")
-                        DebugLogger.log("HTTP", "成功将剪贴板同步至电脑 (耗时 ${elapsed}ms, 状态码: ${response.code})")
-                        onResult?.invoke(true)
+                        DebugLogger.log("HTTP", "成功同步剪贴板到电脑 ($url, ${elapsed}ms)")
+                        onResult?.invoke(true, response.code)
                     } else {
-                        Log.w(TAG, "电脑端返回错误码: ${response.code}")
-                        DebugLogger.log("HTTP", "电脑端返回错误码: ${response.code} (耗时 ${elapsed}ms)")
-                        onResult?.invoke(false)
+                        DebugLogger.log("HTTP", "电脑端返回错误码 ${response.code} ($url, ${elapsed}ms)")
+                        onResult?.invoke(false, response.code)
                     }
                 }
             }
         })
     }
 
-    fun sendClipboard(
-        pcIp: String,
-        httpPort: Int = 18236,
-        text: String,
-        deviceId: String,
-        pinCode: String,
-        onResult: ((Boolean) -> Unit)? = null
-    ) {
-        sendClipboardByUrl(normalizeBaseUrl(pcIp, httpPort), text, deviceId, pinCode, onResult)
-    }
-
-    /**
-     * 周期性向电脑端发送 AES-256-GCM 密文保活心跳，返回 (是否成功, HTTP 状态码)
-     */
-    fun sendHeartbeatByUrl(
+    fun checkEndpointAlive(
         baseUrl: String,
-        pinCode: String,
+        secretKey: String,
         deviceId: String,
         deviceName: String,
-        clientPort: Int = 18237,
-        onResult: ((ok: Boolean, statusCode: Int) -> Unit)? = null
+        onResult: (Boolean, Int) -> Unit
     ) {
         val normalized = normalizeBaseUrl(baseUrl)
-        if (normalized.isEmpty() || pinCode.isEmpty()) {
-            onResult?.invoke(false, -1)
+        if (normalized.isEmpty() || !CryptoUtil.isValidMasterKey(secretKey)) {
+            onResult(false, -1)
             return
         }
-        val url = "$normalized/heartbeat"
-        val authCipher = try {
-            buildAuthCipher(pinCode, deviceId, deviceName, clientPort)
+        val (authCipher, _) = try {
+            buildAuthCipher(secretKey, CryptoUtil.AAD_AUTH_HEARTBEAT, deviceId, deviceName)
         } catch (_: Exception) {
-            onResult?.invoke(false, -1)
+            onResult(false, -1)
             return
         }
-        val json = JSONObject().apply {
-            put("auth_cipher", authCipher)
-        }.toString()
-        val requestBody = json.toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder().url(url).post(requestBody).build()
+        val json = JSONObject().apply { put("auth_cipher", authCipher) }.toString()
+        val request = Request.Builder()
+            .url("$normalized/heartbeat")
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                DebugLogger.log("HEARTBEAT_SEND", "心跳上报失败 ($url): ${e.message}")
-                onResult?.invoke(false, -1)
+                onResult(false, -1)
             }
+
             override fun onResponse(call: Call, response: Response) {
-                val code = response.code
-                val ok = response.isSuccessful
-                response.close()
-                DebugLogger.log("HEARTBEAT_SEND", "心跳上报结果 ($url): $ok (状态码: $code)")
-                onResult?.invoke(ok, code)
+                response.use {
+                    onResult(response.isSuccessful, response.code)
+                }
             }
         })
     }
 
-    fun sendHeartbeat(
-        pcIp: String,
-        httpPort: Int = 18236,
-        pinCode: String,
-        deviceId: String,
-        deviceName: String,
-        clientPort: Int = 18237,
-        onResult: ((Boolean) -> Unit)? = null
+    fun probeLanIpsParallel(
+        lanIps: List<String>,
+        httpPort: Int,
+        expectedDeviceId: String,
+        onHit: (ip: String, devId: String, devName: String, port: Int) -> Unit,
+        onAllFailed: () -> Unit
     ) {
-        sendHeartbeatByUrl(normalizeBaseUrl(pcIp, httpPort), pinCode, deviceId, deviceName, clientPort) { ok, _ ->
-            onResult?.invoke(ok)
+        val targets = lanIps.map { it.trim() }.filter { isPrivateLanIpv4(it) }.distinct()
+        if (targets.isEmpty()) {
+            onAllFailed()
+            return
+        }
+        val matched = AtomicBoolean(false)
+        val remaining = java.util.concurrent.atomic.AtomicInteger(targets.size)
+
+        for (ip in targets) {
+            probeExecutor.execute {
+                var hitHere = false
+                try {
+                    if (!matched.get()) {
+                        val req = Request.Builder()
+                            .url("http://$ip:$httpPort/ping")
+                            .get()
+                            .build()
+                        fastLanProbeClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val body = resp.body?.string() ?: ""
+                                val json = JSONObject(body)
+                                val version = json.optInt("v", 1)
+                                val devId = json.optString("device_id", "")
+                                val devName = json.optString("device_name", "Windows 电脑")
+                                val idMatches = expectedDeviceId.isEmpty() || devId.isEmpty() || devId == expectedDeviceId
+                                if (version >= 2 && idMatches && matched.compareAndSet(false, true)) {
+                                    hitHere = true
+                                    onHit(ip, devId.ifEmpty { expectedDeviceId }, devName, httpPort)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (!hitHere && remaining.decrementAndGet() == 0 && !matched.get()) {
+                        onAllFailed()
+                    }
+                }
+            }
         }
     }
 }
