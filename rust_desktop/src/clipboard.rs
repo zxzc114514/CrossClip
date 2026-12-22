@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::*;
@@ -12,6 +12,17 @@ const CF_UNICODETEXT: u32 = 13;
 static LAST_TEXT_HASH: Mutex<String> = Mutex::new(String::new());
 static WRITE_MUTEX: Mutex<()> = Mutex::new(());
 static IS_UPDATING_SELF: AtomicBool = AtomicBool::new(false);
+static LAST_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+enum ClipboardReadResult {
+    Text(String),
+    NotText,
+    BusyOrError,
+}
+
+fn should_skip_poll(seq: u32, last_seq: u32) -> bool {
+    seq != 0 && seq == last_seq
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -131,7 +142,7 @@ pub fn set_sensitive_clipboard_text(text: &str) -> bool {
     ok
 }
 
-pub fn get_clipboard_text() -> Option<String> {
+fn read_clipboard_text_inner() -> ClipboardReadResult {
     let mut opened = false;
     for retry in 0..5 {
         unsafe {
@@ -144,27 +155,27 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 
     if !opened {
-        return None;
+        return ClipboardReadResult::BusyOrError;
     }
 
     unsafe {
         let h_data = GetClipboardData(CF_UNICODETEXT);
         if h_data.is_null() {
             CloseClipboard();
-            return None;
+            return ClipboardReadResult::NotText;
         }
 
         let max_bytes = GlobalSize(h_data as HGLOBAL);
         if max_bytes == 0 {
             CloseClipboard();
-            return None;
+            return ClipboardReadResult::NotText;
         }
         let max_words = (max_bytes as usize) / 2;
 
         let ptr = GlobalLock(h_data as HGLOBAL) as *const u16;
         if ptr.is_null() {
             CloseClipboard();
-            return None;
+            return ClipboardReadResult::BusyOrError;
         }
 
         let mut len = 0;
@@ -177,8 +188,24 @@ pub fn get_clipboard_text() -> Option<String> {
 
         GlobalUnlock(h_data as HGLOBAL);
         CloseClipboard();
-        Some(result)
+        ClipboardReadResult::Text(result)
     }
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    match read_clipboard_text_inner() {
+        ClipboardReadResult::Text(text) => Some(text),
+        ClipboardReadResult::NotText | ClipboardReadResult::BusyOrError => None,
+    }
+}
+
+/// 供兜底轮询使用的无锁序列号检查：序列号非 0 且未变化时跳过 OpenClipboard
+pub fn poll_clipboard_if_changed() -> Option<String> {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if should_skip_poll(seq, LAST_CLIP_SEQ.load(Ordering::SeqCst)) {
+        return None;
+    }
+    on_clipboard_updated()
 }
 
 pub fn on_clipboard_updated() -> Option<String> {
@@ -186,20 +213,49 @@ pub fn on_clipboard_updated() -> Option<String> {
         return None;
     }
 
-    if let Some(text) = get_clipboard_text() {
-        if text.trim().is_empty() {
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    let text = match read_clipboard_text_inner() {
+        ClipboardReadResult::Text(text) => {
+            if seq_before != 0 {
+                LAST_CLIP_SEQ.store(seq_before, Ordering::SeqCst);
+            }
+            text
+        }
+        ClipboardReadResult::NotText => {
+            if seq_before != 0 {
+                LAST_CLIP_SEQ.store(seq_before, Ordering::SeqCst);
+            }
             return None;
         }
-        // 绝不把本机复制的配对链接向外同步
-        if text.trim().starts_with("crossclip://pair?") {
-            return None;
-        }
-        let hash = crate::crypto::compute_hash(&text);
-        let mut last = LAST_TEXT_HASH.lock().unwrap();
-        if *last != hash {
-            *last = hash;
-            return Some(text);
-        }
+        // OpenClipboard 重试全部失败或锁定异常时绝不推进 LAST_CLIP_SEQ，确保下次兜底重试
+        ClipboardReadResult::BusyOrError => return None,
+    };
+
+    if text.trim().is_empty() {
+        return None;
+    }
+    // 绝不把本机复制的配对链接向外同步
+    if text.trim().starts_with("crossclip://pair?") {
+        return None;
+    }
+    let hash = crate::crypto::compute_hash(&text);
+    let mut last = LAST_TEXT_HASH.lock().unwrap();
+    if *last != hash {
+        *last = hash;
+        return Some(text);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_skip_logic_handles_zero_and_matching_seq() {
+        assert!(!should_skip_poll(0, 0));
+        assert!(!should_skip_poll(0, 42));
+        assert!(!should_skip_poll(43, 42));
+        assert!(should_skip_poll(42, 42));
+    }
 }

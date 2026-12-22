@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 暗黑精密硬件仪表自适应设计令牌 -->
+    <color name="primary">#F4F4F6</color>
+    <color name="primary_dark">#FFFFFF</color>
+    <color name="primary_pressed">#D5D6DC</color>
+    <color name="on_primary">#0A0A0C</color>
+    <color name="accent">#22C58B</color>
+
+    <color name="bg_color">#0A0A0C</color>
+    <color name="card_bg">#131419</color>
+    <color name="drawer_bg">#171920</color>
+    <color name="card_stroke">#262830</color>
+    <color name="card_stroke_strong">#353844</color>
+    <color name="divider_subtle">#20222A</color>
+    <color name="surface_recessed">#1C1E26</color>
+    <color name="chip_bg">#1C1E26</color>
+
+    <color name="text_primary">#F4F4F6</color>
+    <color name="text_secondary">#9B9EA8</color>
+    <color name="text_muted">#676A75</color>
+
+    <!-- 通道与语义状态色（暗底高对比校准） -->
+    <color name="success_color">#22C58B</color>
+    <color name="success_bg">#11271F</color>
+    <color name="success_stroke">#1E4E3D</color>
+
+    <color name="remote_color">#38BDF8</color>
+    <color name="remote_bg">#0F2331</color>
+    <color name="remote_stroke">#1C4460</color>
+
+    <color name="warning_color">#F5B027</color>
+    <color name="warning_bg">#2A200E</color>
+    <color name="warning_stroke">#553F16</color>
+
+    <color name="danger_color">#F06A50</color>
+    <color name="danger_bg">#2B1613</color>
+    <color name="danger_stroke">#592B23</color>
+
+    <!-- 动效流光、连接桥与控件色 -->
+    <color name="border_idle">#262830</color>
+    <color name="border_glow_lan">#22C58B</color>
+    <color name="border_glow_lan_soft">#135A41</color>
+    <color name="border_glow_remote">#38BDF8</color>
+    <color name="border_glow_remote_soft">#175679</color>
+    <color name="border_glow_warn">#F5B027</color>
+    <color name="border_glow_warn_soft">#705012</color>
+    <color name="border_glow_error">#F06A50</color>
+
+    <color name="bridge_track">#2A2C36</color>
+    <color name="bridge_node_fill">#1C1E26</color>
+    <color name="bridge_node_stroke">#353844</color>
+    <color name="bridge_badge_bg">#131419</color>
+
+    <color name="switch_track_off">#2E313B</color>
+    <color name="switch_thumb">#F4F4F6</color>
+    <color name="ripple_subtle">#1FF4F4F6</color>
+    <color name="ripple_on_primary">#220A0A0C</color>
+    <color name="dock_scrim_start">#000A0A0C</color>
+    <color name="dock_scrim_end">#0A0A0C</color>
+    <color name="sheet_handle">#363945</color>
+</resources>

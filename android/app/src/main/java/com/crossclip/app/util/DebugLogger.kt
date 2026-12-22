@@ -18,12 +18,33 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 object DebugLogger {
 
     private const val TAG = "CrossClipDebug"
+    private const val MAX_FILE_BYTES = 5 * 1024 * 1024L
+    private const val MAX_PENDING_ENTRIES = 512
+    private const val MAX_DISPLAY_ENTRIES = 300
+    private const val FLUSH_INTERVAL_SECONDS = 45L
+
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
+    @Volatile
     private var internalLogFile: File? = null
+
+    private val bufferLock = Any()
+    private val fileWriteLock = Any()
+    private val pendingQueue = ArrayDeque<String>(MAX_PENDING_ENTRIES)
+    private val displayRing = ArrayDeque<String>(MAX_DISPLAY_ENTRIES)
+
+    private val flushScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "CrossClipLogFlusher").apply { isDaemon = true }
+        }
+    @Volatile
+    private var schedulerStarted = false
 
     val sessionId: String = java.util.UUID.randomUUID().toString().take(8)
     private val appStartTimeMs = System.currentTimeMillis()
@@ -33,24 +54,38 @@ object DebugLogger {
             val appCtx = context.applicationContext
             val logDir = File(appCtx.filesDir, "logs")
             if (!logDir.exists()) logDir.mkdirs()
-            internalLogFile = File(logDir, "crossclip_debug.log")
-            // 清理历史上写入外部存储的旧日志，避免敏感拓扑信息暴露
-            try {
-                appCtx.getExternalFilesDir(null)?.let { File(it, "crossclip_debug.log").delete() }
-                File(appCtx.filesDir, "crossclip_debug.log").delete()
-            } catch (_: Exception) {}
+            synchronized(fileWriteLock) {
+                internalLogFile = File(logDir, "crossclip_debug.log")
+                // 清理历史上写入外部存储的旧日志，避免敏感拓扑信息暴露
+                try {
+                    appCtx.getExternalFilesDir(null)?.let { File(it, "crossclip_debug.log").delete() }
+                    File(appCtx.filesDir, "crossclip_debug.log").delete()
+                } catch (_: Exception) {}
+                if (!schedulerStarted) {
+                    schedulerStarted = true
+                    flushScheduler.scheduleWithFixedDelay(
+                        {
+                            try {
+                                flush()
+                            } catch (_: Throwable) {}
+                        },
+                        FLUSH_INTERVAL_SECONDS,
+                        FLUSH_INTERVAL_SECONDS,
+                        TimeUnit.SECONDS
+                    )
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "初始化日志文件失败: ${e.message}")
         }
     }
 
-    @Synchronized
     fun log(tag: String, message: String, throwable: Throwable? = null) {
         val nowStr = synchronized(dateFormat) { dateFormat.format(Date()) }
         val elapsedSec = (System.currentTimeMillis() - appStartTimeMs) / 1000
         val threadName = Thread.currentThread().name
         val pid = Process.myPid()
-        
+
         val sb = StringBuilder()
         sb.append("[$nowStr] [+$elapsedSec s] [S:$sessionId] [PID:$pid/$threadName] [$tag] $message\n")
         if (throwable != null) {
@@ -65,17 +100,43 @@ object DebugLogger {
             Log.w(TAG, throwable)
         }
 
-        writeToFile(internalLogFile, entry)
+        // 零热路径阻塞写盘：仅追加至内存环形缓冲，由后台定时线程每 45s 或 flush() 批量落盘
+        synchronized(bufferLock) {
+            if (pendingQueue.size >= MAX_PENDING_ENTRIES) {
+                pendingQueue.removeFirst()
+            }
+            pendingQueue.addLast(entry)
+            if (displayRing.size >= MAX_DISPLAY_ENTRIES) {
+                displayRing.removeFirst()
+            }
+            displayRing.addLast(entry)
+        }
+    }
+
+    fun flush() {
+        synchronized(fileWriteLock) {
+            val file = internalLogFile ?: return
+            val batch = synchronized(bufferLock) {
+                if (pendingQueue.isEmpty()) return
+                val sb = StringBuilder(pendingQueue.size * 128)
+                for (item in pendingQueue) {
+                    sb.append(item)
+                }
+                pendingQueue.clear()
+                sb.toString()
+            }
+            writeToFile(file, batch)
+        }
     }
 
     private fun writeToFile(file: File?, text: String) {
-        if (file == null) return
+        if (file == null || text.isEmpty()) return
         try {
             if (!file.exists()) {
                 file.parentFile?.mkdirs()
                 file.createNewFile()
             }
-            if (file.length() > 5 * 1024 * 1024) { // 5MB 轮转
+            if (file.length() > MAX_FILE_BYTES) { // 5MB 轮转
                 file.delete()
                 file.createNewFile()
             }
@@ -87,41 +148,54 @@ object DebugLogger {
 
     fun getLogFilePath(): String = internalLogFile?.absolutePath ?: "应用私有目录"
 
-    @Synchronized
     fun readTail(maxLines: Int = 200): String {
-        return try {
-            val file = getPrimaryLogFile() ?: return "日志文件未初始化"
-            if (!file.exists()) return "暂无日志记录"
-            val lines = file.readLines()
-            lines.takeLast(maxLines).joinToString("\n")
-        } catch (e: Exception) {
-            "读取日志失败: ${e.javaClass.simpleName}: ${e.message}"
+        flush()
+        return synchronized(fileWriteLock) {
+            try {
+                val file = getPrimaryLogFile() ?: return@synchronized "日志文件未初始化"
+                if (!file.exists()) return@synchronized "暂无日志记录"
+                val lines = file.readLines()
+                lines.takeLast(maxLines).joinToString("\n")
+            } catch (e: Exception) {
+                "读取日志失败: ${e.javaClass.simpleName}: ${e.message}"
+            }
         }
     }
 
-    @Synchronized
     fun readAll(): String {
-        return try {
-            val file = getPrimaryLogFile() ?: return "日志文件未初始化"
-            if (!file.exists()) return "暂无日志记录"
-            file.readText()
-        } catch (e: Exception) {
-            "读取全部日志失败: ${e.javaClass.simpleName}: ${e.message}"
+        flush()
+        return synchronized(fileWriteLock) {
+            try {
+                val file = getPrimaryLogFile() ?: return@synchronized "日志文件未初始化"
+                if (!file.exists()) return@synchronized "暂无日志记录"
+                file.readText()
+            } catch (e: Exception) {
+                "读取全部日志失败: ${e.javaClass.simpleName}: ${e.message}"
+            }
         }
     }
 
-    @Synchronized
     fun clear(): Boolean {
-        return try {
-            internalLogFile?.delete()
-            log("LOG", "日志文件已清空")
-            true
-        } catch (e: Exception) {
-            false
+        val cleared = synchronized(fileWriteLock) {
+            try {
+                synchronized(bufferLock) {
+                    pendingQueue.clear()
+                    displayRing.clear()
+                }
+                internalLogFile?.delete()
+                true
+            } catch (e: Exception) {
+                false
+            }
         }
+        if (cleared) {
+            log("LOG", "日志文件已清空")
+        }
+        return cleared
     }
 
     fun shareLogFile(context: Context) {
+        flush()
         val file = getPrimaryLogFile()
         if (file == null || !file.exists() || file.length() == 0L) {
             android.widget.Toast.makeText(context, "暂无日志可导出", android.widget.Toast.LENGTH_SHORT).show()
@@ -150,6 +224,7 @@ object DebugLogger {
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             log("CRASH", "捕获未捕获异常: 线程=${thread.name}", throwable)
+            flush()
             defaultHandler?.uncaughtException(thread, throwable)
         }
     }

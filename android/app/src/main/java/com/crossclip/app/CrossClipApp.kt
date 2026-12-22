@@ -29,10 +29,12 @@ class CrossClipApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         DebugLogger.logTrimMemory(level)
+        DebugLogger.flush()
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
         DebugLogger.log("SYS_MEMORY", "收到系统最高级别内存匮乏通知 onLowMemory")
+        DebugLogger.flush()
     }
 }

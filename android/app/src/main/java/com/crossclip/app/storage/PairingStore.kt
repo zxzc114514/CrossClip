@@ -2,13 +2,17 @@ package com.crossclip.app.storage
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.network.HttpUploader
 import java.net.URLDecoder
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import javax.crypto.AEADBadTagException
 
 data class PairingPayload(
     val version: Int,
@@ -82,7 +86,7 @@ object PairingUriParser {
         val lanIps = params["l"]
             ?.split(',')
             ?.map { it.trim() }
-            ?.filter { HttpUploader.isPrivateLanIpv4(it) }
+            ?.filter { HttpUploader.isLanOrTailnetIpv4(it) }
             ?.distinct()
             ?: emptyList()
 
@@ -103,6 +107,8 @@ class PairingStore(context: Context) {
     private val appContext = context.applicationContext
     private val legacyPrefs: SharedPreferences =
         appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+    private val seqPrefs: SharedPreferences =
+        appContext.getSharedPreferences(SEQ_PREFS_NAME, Context.MODE_PRIVATE)
     private val securePrefs: SharedPreferences? = createSecurePrefs(appContext)
 
     // 极端情况下 Keystore 完全不可用时，仅保活于内存，绝不静默明文落盘
@@ -111,12 +117,34 @@ class PairingStore(context: Context) {
     @Volatile
     private var memoryOnlyIpcToken: String = ""
 
+    // 内存缓存配对信息与非机密 seq 状态，避免高频 updateLastSeq 反复全量解密
+    @Volatile
+    private var cachedProfile: PairingProfile? = null
+    @Volatile
+    private var cachedLastSeq: Long = 0L
+    @Volatile
+    private var cachedLastBootId: String = ""
+    @Volatile
+    private var seqDirty: Boolean = false
+    private var lastSeqWriteElapsedMs: Long = 0L
+
     val isSecureStorageReady: Boolean
         get() = securePrefs != null
 
     init {
         purgeLegacySecrets()
+        initSeqStateAndMigrate()
         ensureIpcToken()
+    }
+
+    private fun isKeystoreOrCryptoFailure(throwable: Throwable): Boolean {
+        return generateSequence(throwable) { it.cause }
+            .take(10)
+            .any {
+                it is KeyStoreException ||
+                    it is AEADBadTagException ||
+                    it is GeneralSecurityException
+            }
     }
 
     private fun createSecurePrefs(ctx: Context): SharedPreferences? {
@@ -128,7 +156,14 @@ class PairingStore(context: Context) {
         return try {
             buildEncryptedPrefs(ctx)
         } catch (e: Exception) {
-            Log.w(TAG, "EncryptedSharedPreferences 初始化失败，清理损坏 Keystore 别名后重建: ${e.message}")
+            if (!isKeystoreOrCryptoFailure(e)) {
+                Log.e(
+                    TAG,
+                    "EncryptedSharedPreferences 初始化遇到非密钥异常，保留原文件并退回仅内存态: ${e.javaClass.name}: ${e.message}"
+                )
+                return null
+            }
+            Log.w(TAG, "EncryptedSharedPreferences 密钥/加密异常，清理损坏 Keystore 别名后重建: ${e.javaClass.name}: ${e.message}")
             try {
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
@@ -140,6 +175,41 @@ class PairingStore(context: Context) {
                 Log.e(TAG, "AndroidKeyStore 不可用，拒绝明文落盘，退回仅内存态: ${ex.message}")
                 null
             }
+        }
+    }
+
+    private fun initSeqStateAndMigrate() {
+        val hasSeqInPlainPrefs = seqPrefs.contains(KEY_LAST_SEQ) || seqPrefs.contains(KEY_LAST_BOOT_ID)
+        if (hasSeqInPlainPrefs) {
+            cachedLastSeq = seqPrefs.getLong(KEY_LAST_SEQ, 0L)
+            cachedLastBootId = seqPrefs.getString(KEY_LAST_BOOT_ID, "") ?: ""
+            return
+        }
+        val prefs = securePrefs ?: return
+        val hasLegacySeq = try {
+            prefs.contains(KEY_LAST_SEQ) || prefs.contains(KEY_LAST_BOOT_ID)
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasLegacySeq) return
+        try {
+            val migratedSeq = prefs.getLong(KEY_LAST_SEQ, 0L)
+            val migratedBootId = prefs.getString(KEY_LAST_BOOT_ID, "") ?: ""
+            val saved = seqPrefs.edit()
+                .putLong(KEY_LAST_SEQ, migratedSeq)
+                .putString(KEY_LAST_BOOT_ID, migratedBootId)
+                .commit()
+            cachedLastSeq = migratedSeq
+            cachedLastBootId = migratedBootId
+            if (saved) {
+                lastSeqWriteElapsedMs = SystemClock.elapsedRealtime()
+                prefs.edit()
+                    .remove(KEY_LAST_SEQ)
+                    .remove(KEY_LAST_BOOT_ID)
+                    .apply()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "迁移 lastSeq/lastBootId 至普通 prefs 失败: ${e.message}")
         }
     }
 
@@ -191,12 +261,20 @@ class PairingStore(context: Context) {
 
     @Synchronized
     fun loadProfile(): PairingProfile {
-        val prefs = securePrefs ?: return memoryOnlyProfile ?: PairingProfile()
+        val prefs = securePrefs
+        if (prefs == null) {
+            val mem = memoryOnlyProfile ?: return PairingProfile()
+            return mem.copy(lastSeq = cachedLastSeq, lastBootId = cachedLastBootId)
+        }
+        val cached = cachedProfile
+        if (cached != null) {
+            return cached.copy(lastSeq = cachedLastSeq, lastBootId = cachedLastBootId)
+        }
         val rawKey = prefs.getString(KEY_SECRET, "") ?: ""
         val validKey = if (CryptoUtil.isValidMasterKey(rawKey)) rawKey else ""
         val lanCsv = prefs.getString(KEY_LAN_IPS, "") ?: ""
-        val lanIps = lanCsv.split(',').map { it.trim() }.filter { HttpUploader.isPrivateLanIpv4(it) }.distinct()
-        return PairingProfile(
+        val lanIps = lanCsv.split(',').map { it.trim() }.filter { HttpUploader.isLanOrTailnetIpv4(it) }.distinct()
+        val loaded = PairingProfile(
             deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
             deviceName = prefs.getString(KEY_DEVICE_NAME, "") ?: "",
             secretKey = validKey,
@@ -204,42 +282,59 @@ class PairingStore(context: Context) {
             remoteUrl = HttpUploader.normalizeRemoteHttpsUrl(prefs.getString(KEY_REMOTE_URL, "") ?: ""),
             lanIps = lanIps,
             lastSavedPcIp = prefs.getString(KEY_LAST_PC_IP, "") ?: "",
-            lastSeq = prefs.getLong(KEY_LAST_SEQ, 0L),
-            lastBootId = prefs.getString(KEY_LAST_BOOT_ID, "") ?: ""
+            lastSeq = cachedLastSeq,
+            lastBootId = cachedLastBootId
         )
+        cachedProfile = loaded
+        return loaded
     }
 
     @Synchronized
     fun savePairing(payload: PairingPayload): PairingProfile {
         val firstLan = payload.lanIps.firstOrNull() ?: ""
+        val validKey = if (CryptoUtil.isValidMasterKey(payload.secretKey)) payload.secretKey else ""
+        val normalizedRemote = HttpUploader.normalizeRemoteHttpsUrl(payload.remoteUrl)
+        val filteredLanIps = payload.lanIps.filter { HttpUploader.isLanOrTailnetIpv4(it) }.distinct()
+        val savedProfile = PairingProfile(
+            deviceId = payload.deviceId,
+            deviceName = payload.deviceName,
+            secretKey = validKey,
+            httpPort = payload.httpPort,
+            remoteUrl = normalizedRemote,
+            lanIps = filteredLanIps,
+            lastSavedPcIp = firstLan,
+            lastSeq = 0L,
+            lastBootId = ""
+        )
+
+        cachedLastSeq = 0L
+        cachedLastBootId = ""
+        seqDirty = false
+        lastSeqWriteElapsedMs = SystemClock.elapsedRealtime()
+        seqPrefs.edit()
+            .putLong(KEY_LAST_SEQ, 0L)
+            .putString(KEY_LAST_BOOT_ID, "")
+            .apply()
+
         val prefs = securePrefs
         if (prefs == null) {
-            val mem = PairingProfile(
-                deviceId = payload.deviceId,
-                deviceName = payload.deviceName,
-                secretKey = payload.secretKey,
-                httpPort = payload.httpPort,
-                remoteUrl = HttpUploader.normalizeRemoteHttpsUrl(payload.remoteUrl),
-                lanIps = payload.lanIps,
-                lastSavedPcIp = firstLan,
-                lastSeq = 0L,
-                lastBootId = ""
-            )
-            memoryOnlyProfile = mem
-            return mem
+            memoryOnlyProfile = savedProfile
+            cachedProfile = savedProfile
+            return savedProfile
         }
         prefs.edit()
             .putString(KEY_SECRET, payload.secretKey)
             .putString(KEY_DEVICE_ID, payload.deviceId)
             .putString(KEY_DEVICE_NAME, payload.deviceName)
             .putInt(KEY_HTTP_PORT, payload.httpPort)
-            .putString(KEY_REMOTE_URL, HttpUploader.normalizeRemoteHttpsUrl(payload.remoteUrl))
-            .putString(KEY_LAN_IPS, payload.lanIps.joinToString(","))
+            .putString(KEY_REMOTE_URL, normalizedRemote)
+            .putString(KEY_LAN_IPS, filteredLanIps.joinToString(","))
             .putString(KEY_LAST_PC_IP, firstLan)
-            .putLong(KEY_LAST_SEQ, 0L)
-            .putString(KEY_LAST_BOOT_ID, "")
+            .remove(KEY_LAST_SEQ)
+            .remove(KEY_LAST_BOOT_ID)
             .apply()
-        return loadProfile()
+        cachedProfile = savedProfile
+        return savedProfile
     }
 
     @Synchronized
@@ -253,60 +348,135 @@ class PairingStore(context: Context) {
         lastBootId: String? = null,
         resetSeqTo: Long? = null
     ): PairingProfile {
+        val cur = loadProfile()
+        val nextDeviceId = deviceId?.takeIf { it.isNotBlank() } ?: cur.deviceId
+        val nextDeviceName = deviceName?.takeIf { it.isNotBlank() } ?: cur.deviceName
+        val nextHttpPort = httpPort?.takeIf { it in 1..65535 } ?: cur.httpPort
+        val nextRemoteUrl = remoteUrl?.let { HttpUploader.normalizeRemoteHttpsUrl(it) } ?: cur.remoteUrl
+        val nextLanIps = lanIps?.filter { HttpUploader.isLanOrTailnetIpv4(it) }?.distinct() ?: cur.lanIps
+        val nextLastSavedPcIp = lastSavedPcIp ?: cur.lastSavedPcIp
+        val shouldUpdateSeq = resetSeqTo != null && resetSeqTo >= 0L
+        val shouldUpdateBootId = lastBootId != null
+
+        if (shouldUpdateSeq || shouldUpdateBootId) {
+            if (resetSeqTo != null && resetSeqTo >= 0L) cachedLastSeq = resetSeqTo
+            if (lastBootId != null) cachedLastBootId = lastBootId
+            seqDirty = false
+            lastSeqWriteElapsedMs = SystemClock.elapsedRealtime()
+            val seqEditor = seqPrefs.edit()
+            if (shouldUpdateSeq) seqEditor.putLong(KEY_LAST_SEQ, cachedLastSeq)
+            if (shouldUpdateBootId) seqEditor.putString(KEY_LAST_BOOT_ID, cachedLastBootId)
+            seqEditor.apply()
+        }
+
+        val updated = cur.copy(
+            deviceId = nextDeviceId,
+            deviceName = nextDeviceName,
+            httpPort = nextHttpPort,
+            remoteUrl = nextRemoteUrl,
+            lanIps = nextLanIps,
+            lastSavedPcIp = nextLastSavedPcIp,
+            lastBootId = cachedLastBootId,
+            lastSeq = cachedLastSeq
+        )
+
         val prefs = securePrefs
         if (prefs == null) {
-            val cur = memoryOnlyProfile ?: PairingProfile()
-            val updated = cur.copy(
-                deviceId = deviceId?.takeIf { it.isNotBlank() } ?: cur.deviceId,
-                deviceName = deviceName?.takeIf { it.isNotBlank() } ?: cur.deviceName,
-                httpPort = httpPort?.takeIf { it in 1..65535 } ?: cur.httpPort,
-                remoteUrl = remoteUrl?.let { HttpUploader.normalizeRemoteHttpsUrl(it) } ?: cur.remoteUrl,
-                lanIps = lanIps?.filter { HttpUploader.isPrivateLanIpv4(it) }?.distinct() ?: cur.lanIps,
-                lastSavedPcIp = lastSavedPcIp ?: cur.lastSavedPcIp,
-                lastBootId = lastBootId ?: cur.lastBootId,
-                lastSeq = resetSeqTo ?: cur.lastSeq
-            )
             memoryOnlyProfile = updated
+            cachedProfile = updated
             return updated
         }
         val editor = prefs.edit()
-        if (!deviceId.isNullOrBlank()) editor.putString(KEY_DEVICE_ID, deviceId)
-        if (!deviceName.isNullOrBlank()) editor.putString(KEY_DEVICE_NAME, deviceName)
-        if (httpPort != null && httpPort in 1..65535) editor.putInt(KEY_HTTP_PORT, httpPort)
-        if (remoteUrl != null) editor.putString(KEY_REMOTE_URL, HttpUploader.normalizeRemoteHttpsUrl(remoteUrl))
-        if (lanIps != null) {
-            editor.putString(KEY_LAN_IPS, lanIps.filter { HttpUploader.isPrivateLanIpv4(it) }.distinct().joinToString(","))
+        var hasSecureChanges = false
+        if (!deviceId.isNullOrBlank()) {
+            editor.putString(KEY_DEVICE_ID, nextDeviceId)
+            hasSecureChanges = true
         }
-        if (lastSavedPcIp != null) editor.putString(KEY_LAST_PC_IP, lastSavedPcIp)
-        if (lastBootId != null) editor.putString(KEY_LAST_BOOT_ID, lastBootId)
-        if (resetSeqTo != null && resetSeqTo >= 0L) editor.putLong(KEY_LAST_SEQ, resetSeqTo)
-        editor.apply()
-        return loadProfile()
+        if (!deviceName.isNullOrBlank()) {
+            editor.putString(KEY_DEVICE_NAME, nextDeviceName)
+            hasSecureChanges = true
+        }
+        if (httpPort != null && httpPort in 1..65535) {
+            editor.putInt(KEY_HTTP_PORT, nextHttpPort)
+            hasSecureChanges = true
+        }
+        if (remoteUrl != null) {
+            editor.putString(KEY_REMOTE_URL, nextRemoteUrl)
+            hasSecureChanges = true
+        }
+        if (lanIps != null) {
+            editor.putString(KEY_LAN_IPS, nextLanIps.joinToString(","))
+            hasSecureChanges = true
+        }
+        if (lastSavedPcIp != null) {
+            editor.putString(KEY_LAST_PC_IP, nextLastSavedPcIp)
+            hasSecureChanges = true
+        }
+        if (hasSecureChanges) {
+            editor.apply()
+        }
+        cachedProfile = updated
+        return updated
     }
 
     @Synchronized
     fun updateLastSeq(seq: Long, bootId: String? = null): PairingProfile {
         val cur = loadProfile()
         if (!cur.isPaired()) return cur
-        val prefs = securePrefs
-        if (prefs == null) {
-            val updated = cur.copy(
-                lastSeq = if (seq >= 0L) seq else cur.lastSeq,
-                lastBootId = bootId?.takeIf { it.isNotBlank() } ?: cur.lastBootId
-            )
-            memoryOnlyProfile = updated
-            return updated
+        val nextSeq = if (seq >= 0L) seq else cachedLastSeq
+        val nextBootId = bootId?.takeIf { it.isNotBlank() } ?: cachedLastBootId
+        if (nextSeq == cachedLastSeq && nextBootId == cachedLastBootId) {
+            return cur
         }
-        val editor = prefs.edit()
-        if (seq >= 0L) editor.putLong(KEY_LAST_SEQ, seq)
-        if (!bootId.isNullOrBlank()) editor.putString(KEY_LAST_BOOT_ID, bootId)
-        editor.apply()
-        return loadProfile()
+        cachedLastSeq = nextSeq
+        cachedLastBootId = nextBootId
+        seqDirty = true
+
+        val updated = cur.copy(
+            lastSeq = nextSeq,
+            lastBootId = nextBootId
+        )
+        if (securePrefs == null) {
+            memoryOnlyProfile = updated
+        }
+        cachedProfile = updated
+
+        val now = SystemClock.elapsedRealtime()
+        if (lastSeqWriteElapsedMs == 0L || now - lastSeqWriteElapsedMs >= SEQ_FLUSH_INTERVAL_MS) {
+            seqPrefs.edit()
+                .putLong(KEY_LAST_SEQ, cachedLastSeq)
+                .putString(KEY_LAST_BOOT_ID, cachedLastBootId)
+                .apply()
+            seqDirty = false
+            lastSeqWriteElapsedMs = now
+        }
+        return updated
+    }
+
+    @Synchronized
+    fun flush() {
+        if (!seqDirty) return
+        try {
+            seqPrefs.edit()
+                .putLong(KEY_LAST_SEQ, cachedLastSeq)
+                .putString(KEY_LAST_BOOT_ID, cachedLastBootId)
+                .commit()
+            seqDirty = false
+            lastSeqWriteElapsedMs = SystemClock.elapsedRealtime()
+        } catch (e: Exception) {
+            Log.w(TAG, "刷新 seq 状态失败: ${e.message}")
+        }
     }
 
     @Synchronized
     fun clearPairing() {
         memoryOnlyProfile = null
+        cachedProfile = null
+        cachedLastSeq = 0L
+        cachedLastBootId = ""
+        seqDirty = false
+        lastSeqWriteElapsedMs = 0L
+        seqPrefs.edit().clear().apply()
         val prefs = securePrefs
         if (prefs != null) {
             // 保留本地 IPC Token，仅清除电脑配对信息
@@ -323,7 +493,9 @@ class PairingStore(context: Context) {
         private const val TAG = "CrossClipPairingStore"
         private const val LEGACY_PREFS_NAME = "cross_clip_config"
         private const val SECURE_PREFS_NAME = "cross_clip_secure_v2"
+        private const val SEQ_PREFS_NAME = "cross_clip_seq_state"
         private const val OLD_FALLBACK_PREFS_NAME = "cross_clip_secure_fallback_v2"
+        private const val SEQ_FLUSH_INTERVAL_MS = 2000L
 
         private const val KEY_IPC_TOKEN = "ipc_token_v2"
         private const val KEY_SECRET = "secret_key_v2"

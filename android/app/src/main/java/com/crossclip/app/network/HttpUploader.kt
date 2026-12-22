@@ -1,11 +1,13 @@
 package com.crossclip.app.network
 
+import android.net.Network
 import android.util.Log
 import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.util.DebugLogger
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,6 +17,10 @@ import okhttp3.Response
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.Proxy
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,44 +47,296 @@ object HttpUploader {
     internal val strictHttpsForPublicInterceptor = Interceptor { chain ->
         val req = chain.request()
         val url = req.url
-        if (!url.isHttps && !isPrivateLanIpv4(url.host) && url.host != "127.0.0.1") {
+        if (!url.isHttps && !isLanOrTailnetIpv4(url.host) && url.host != "127.0.0.1") {
             throw IOException("Blocked cleartext HTTP request to non-LAN host: ${url.host}")
         }
         chain.proceed(req)
     }
 
-    private val client = OkHttpClient.Builder()
+    internal val sharedConnectionPool = ConnectionPool(5, 3, TimeUnit.MINUTES)
+
+    /** 单一根 OkHttpClient：统一共享连接池与 Dispatcher 线程池 */
+    internal val rootClient: OkHttpClient = OkHttpClient.Builder()
         .addNetworkInterceptor(strictHttpsForPublicInterceptor)
         .followRedirects(false)
         .followSslRedirects(false)
         .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(5, 3, TimeUnit.MINUTES))
+        .connectionPool(sharedConnectionPool)
         .retryOnConnectionFailure(true)
         .build()
 
-    private val fastLanProbeClient = OkHttpClient.Builder()
-        .addNetworkInterceptor(strictHttpsForPublicInterceptor)
-        .followRedirects(false)
-        .followSslRedirects(false)
+    /** 公网视图：保留系统 HTTP 代理与 VPN 路由，供 HTTPS/SSE 公网通道使用 */
+    val remoteClient: OkHttpClient = rootClient.newBuilder().build()
+
+    /** 局域网/Tailnet 视图：显式绕过手机 HTTP 代理（仍走系统路由表，供 Tailnet TUN 正常通行） */
+    val lanClient: OkHttpClient = rootClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .build()
+
+    private val fastLanProbeClient: OkHttpClient = lanClient.newBuilder()
         .connectTimeout(650, TimeUnit.MILLISECONDS)
         .readTimeout(650, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
+    @Volatile
+    private var wifiNetworkProvider: (() -> Network?)? = null
+    @Volatile
+    private var cachedWifiNetwork: Network? = null
+    @Volatile
+    private var cachedWifiLanClient: OkHttpClient? = null
+    @Volatile
+    private var cachedWifiProbeClient: OkHttpClient? = null
+
     private val probeExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "CrossClip-LanProbe").apply { isDaemon = true }
     }
 
-    fun isPrivateLanIpv4(host: String): Boolean {
+    fun setWifiNetworkProvider(provider: (() -> Network?)?) {
+        wifiNetworkProvider = provider
+        if (provider == null) {
+            synchronized(this) {
+                cachedWifiNetwork = null
+                cachedWifiLanClient = null
+                cachedWifiProbeClient = null
+            }
+        }
+    }
+
+    fun evictAllConnections() {
+        try {
+            sharedConnectionPool.evictAll()
+        } catch (_: Exception) {}
+        synchronized(this) {
+            cachedWifiNetwork = null
+            cachedWifiLanClient = null
+            cachedWifiProbeClient = null
+        }
+    }
+
+    private fun currentWifiNetwork(): Network? {
+        return try {
+            wifiNetworkProvider?.invoke()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractHost(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        trimmed.toHttpUrlOrNull()?.host?.let { return it }
+        val withoutScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> trimmed.substring(7)
+            else -> trimmed
+        }
+        return withoutScheme.substringBefore('/').substringBefore(':')
+    }
+
+    private fun getOrCreateWifiLanClient(wifiNetwork: Network): OkHttpClient? {
+        synchronized(this) {
+            val cachedLan = cachedWifiLanClient
+            if (cachedWifiNetwork == wifiNetwork && cachedLan != null) {
+                return cachedLan
+            }
+            return try {
+                val sf = wifiNetwork.socketFactory
+                val lanBound = lanClient.newBuilder().socketFactory(sf).build()
+                val probeBound = fastLanProbeClient.newBuilder().socketFactory(sf).build()
+                cachedWifiNetwork = wifiNetwork
+                cachedWifiLanClient = lanBound
+                cachedWifiProbeClient = probeBound
+                lanBound
+            } catch (e: Exception) {
+                DebugLogger.log("HTTP", "绑定 Wi-Fi socketFactory 失败，回退普通 lanClient: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private fun getOrCreateWifiProbeClient(wifiNetwork: Network): OkHttpClient? {
+        synchronized(this) {
+            val cachedProbe = cachedWifiProbeClient
+            if (cachedWifiNetwork == wifiNetwork && cachedProbe != null) {
+                return cachedProbe
+            }
+            getOrCreateWifiLanClient(wifiNetwork)
+            return cachedWifiProbeClient
+        }
+    }
+
+    /**
+     * 仅对 RFC1918 私网 IP 可选绑定底层 Wi-Fi socketFactory（尝试绕过 allowBypass VPN）；
+     * 严禁将 100.64.0.0/10 Tailnet IP 绑到 Wi-Fi socketFactory，否则会绕过 Tailscale TUN。
+     */
+    fun createLanClientForUrl(url: String, wifiNetwork: Network? = null): OkHttpClient {
+        val host = extractHost(url)
+        if (wifiNetwork != null && isPrivateLanIpv4(host)) {
+            return getOrCreateWifiLanClient(wifiNetwork) ?: lanClient
+        }
+        return lanClient
+    }
+
+    internal fun createLanProbeClientForUrl(url: String, timeoutMs: Long = 650L): Pair<OkHttpClient, Boolean> {
+        val clamped = timeoutMs.coerceIn(300L, 5_000L)
+        val host = extractHost(url)
+        val wifiNet = if (isPrivateLanIpv4(host)) currentWifiNetwork() else null
+        if (wifiNet != null) {
+            val wifiProbe = getOrCreateWifiProbeClient(wifiNet)
+            if (wifiProbe != null) {
+                val client = if (clamped == 650L) {
+                    wifiProbe
+                } else {
+                    wifiProbe.newBuilder()
+                        .connectTimeout(clamped, TimeUnit.MILLISECONDS)
+                        .readTimeout(clamped, TimeUnit.MILLISECONDS)
+                        .build()
+                }
+                return client to true
+            }
+        }
+        val fallback = if (clamped == 650L) {
+            fastLanProbeClient
+        } else {
+            fastLanProbeClient.newBuilder()
+                .connectTimeout(clamped, TimeUnit.MILLISECONDS)
+                .readTimeout(clamped, TimeUnit.MILLISECONDS)
+                .build()
+        }
+        return fallback to false
+    }
+
+    internal fun createSseClientForUrl(url: String, allowWifiBinding: Boolean = true): Pair<OkHttpClient, Boolean> {
+        val host = extractHost(url)
+        val wifiNet = if (allowWifiBinding && isPrivateLanIpv4(host)) currentWifiNetwork() else null
+        val (base, usedWifiBinding) = when {
+            isPrivateLanIpv4(host) -> {
+                val bound = if (wifiNet != null) getOrCreateWifiLanClient(wifiNet) else null
+                if (bound != null) bound to true else lanClient to false
+            }
+            isTailnetIp(host) || host == "127.0.0.1" -> lanClient to false
+            else -> remoteClient to false
+        }
+        val sseClient = base.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+        return sseClient to usedWifiBinding
+    }
+
+    private fun resolveClientForUrl(url: String, allowWifiBinding: Boolean = true): Pair<OkHttpClient, Boolean> {
+        val host = extractHost(url)
+        return when {
+            isPrivateLanIpv4(host) -> {
+                val wifiNet = if (allowWifiBinding) currentWifiNetwork() else null
+                val bound = if (wifiNet != null) getOrCreateWifiLanClient(wifiNet) else null
+                if (bound != null) bound to true else lanClient to false
+            }
+            isTailnetIp(host) || host == "127.0.0.1" -> lanClient to false
+            else -> remoteClient to false
+        }
+    }
+
+    private fun applyTimeoutIfNeeded(base: OkHttpClient, timeoutMs: Long?): OkHttpClient {
+        if (timeoutMs == null || timeoutMs == 5000L) return base
+        val clamped = timeoutMs.coerceIn(500L, 15_000L)
+        return base.newBuilder()
+            .connectTimeout(clamped, TimeUnit.MILLISECONDS)
+            .writeTimeout(clamped, TimeUnit.MILLISECONDS)
+            .readTimeout(clamped, TimeUnit.MILLISECONDS)
+            .callTimeout(clamped + 500L, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private fun enqueueWithLanFallback(
+        url: String,
+        request: Request,
+        timeoutMs: Long? = null,
+        callback: Callback
+    ) {
+        val (primaryBase, usedWifiBinding) = resolveClientForUrl(url, allowWifiBinding = true)
+        val primaryClient = applyTimeoutIfNeeded(primaryBase, timeoutMs)
+        primaryClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (usedWifiBinding && !call.isCanceled()) {
+                    DebugLogger.log("HTTP", "Wi-Fi 绑定直连失败，回退普通 lanClient 重试 ($url): ${e.message}")
+                    val fallbackClient = applyTimeoutIfNeeded(lanClient, timeoutMs)
+                    fallbackClient.newCall(request).enqueue(callback)
+                } else {
+                    callback.onFailure(call, e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                callback.onResponse(call, response)
+            }
+        })
+    }
+
+    private fun parseIpv4Octets(host: String): IntArray? {
         val parts = host.trim().split('.')
-        if (parts.size != 4) return false
-        val nums = parts.map { it.toIntOrNull() ?: return false }
-        if (nums.any { it !in 0..255 }) return false
+        if (parts.size != 4) return null
+        val nums = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.length > 1 && part[0] == '0') return null
+            if (!part.all { it in '0'..'9' }) return null
+            val num = part.toIntOrNull() ?: return null
+            if (num !in 0..255) return null
+            nums[i] = num
+        }
+        return nums
+    }
+
+    fun isPrivateLanIpv4(host: String): Boolean {
+        val nums = parseIpv4Octets(host) ?: return false
         return nums[0] == 10 ||
             (nums[0] == 172 && nums[1] in 16..31) ||
             (nums[0] == 192 && nums[1] == 168)
+    }
+
+    /** 严格判断 IPv4 Tailnet 地址段 100.64.0.0/10 */
+    fun isTailnetIp(host: String): Boolean {
+        val nums = parseIpv4Octets(host) ?: return false
+        return nums[0] == 100 && nums[1] in 64..127
+    }
+
+    /** 判断是否为 RFC1918 私网 IPv4 或 Tailnet 100.64.0.0/10 IPv4 */
+    fun isLanOrTailnetIpv4(host: String): Boolean {
+        return isPrivateLanIpv4(host) || isTailnetIp(host)
+    }
+
+    /**
+     * 精准检测本机是否存在活跃 Tailnet 接口（避开运营商蜂窝 CGNAT 100.64.0.0/10）：
+     * 仅检查名称包含 tailscale 或 tun（不区分大小写）且 isUp && !isLoopback 的网卡。
+     */
+    fun hasActiveTailnetInterface(): Boolean {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
+            while (interfaces.hasMoreElements()) {
+                val ni = interfaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                val name = (ni.name ?: "").lowercase(Locale.ROOT)
+                if (!name.contains("tailscale") && !name.contains("tun")) continue
+                val addrs = ni.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (isTailnetIp(ip)) return true
+                    }
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** 专用于公网穿透地址规范化：强制 HTTPS，拒绝 http:// 明文公网降级 */
@@ -87,8 +345,8 @@ object HttpUploader {
         if (trimmed.isEmpty()) return ""
         if (trimmed.startsWith("http://", ignoreCase = true)) return ""
         val withScheme = if (trimmed.startsWith("https://", ignoreCase = true)) trimmed else "https://$trimmed"
-        val host = withScheme.removePrefix("https://").substringBefore('/').substringBefore(':')
-        return if (host.isBlank() || isPrivateLanIpv4(host) || host == "127.0.0.1") "" else withScheme
+        val host = withScheme.substring(8).substringBefore('/').substringBefore(':')
+        return if (host.isBlank() || isLanOrTailnetIpv4(host) || host == "127.0.0.1") "" else withScheme
     }
 
     fun normalizeBaseUrl(rawInput: String, defaultPort: Int = 18236): String {
@@ -96,11 +354,11 @@ object HttpUploader {
         if (trimmed.isEmpty()) return ""
         if (trimmed.startsWith("https://", ignoreCase = true)) return trimmed
         if (trimmed.startsWith("http://", ignoreCase = true)) {
-            val host = trimmed.removePrefix("http://").substringBefore('/').substringBefore(':')
-            return if (isPrivateLanIpv4(host) || host == "127.0.0.1") trimmed else ""
+            val host = trimmed.substring(7).substringBefore('/').substringBefore(':')
+            return if (isLanOrTailnetIpv4(host) || host == "127.0.0.1") trimmed else ""
         }
         val hostOnly = trimmed.substringBefore(':')
-        return if (isPrivateLanIpv4(hostOnly)) {
+        return if (isLanOrTailnetIpv4(hostOnly)) {
             if (trimmed.contains(':')) "http://$trimmed" else "http://$trimmed:$defaultPort"
         } else {
             normalizeRemoteHttpsUrl(trimmed)
@@ -178,7 +436,7 @@ object HttpUploader {
             .post(json.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        enqueueWithLanFallback(url, request, null, object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 Log.d(TAG, "握手连接失败 ($url): ${e.message}")
                 DebugLogger.log("HTTP", "握手连接失败 ($url): ${e.javaClass.simpleName}: ${e.message}")
@@ -234,7 +492,7 @@ object HttpUploader {
                                 if (arr != null) {
                                     for (i in 0 until arr.length()) {
                                         val ip = arr.optString(i, "").trim()
-                                        if (isPrivateLanIpv4(ip)) lanList.add(ip)
+                                        if (isLanOrTailnetIpv4(ip)) lanList.add(ip)
                                     }
                                 }
                                 DebugLogger.log(
@@ -320,7 +578,7 @@ object HttpUploader {
             .post(envelope.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        enqueueWithLanFallback(url, request, null, object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val elapsed = System.currentTimeMillis() - startTime
                 DebugLogger.log("HTTP", "发送剪贴板失败 ($url, ${elapsed}ms): ${e.message}")
@@ -347,6 +605,7 @@ object HttpUploader {
         secretKey: String,
         deviceId: String,
         deviceName: String,
+        timeoutMs: Long = 5000L,
         onResult: (Boolean, Int) -> Unit
     ) {
         val normalized = normalizeBaseUrl(baseUrl)
@@ -361,12 +620,13 @@ object HttpUploader {
             return
         }
         val json = JSONObject().apply { put("auth_cipher", authCipher) }.toString()
+        val url = "$normalized/heartbeat"
         val request = Request.Builder()
-            .url("$normalized/heartbeat")
+            .url(url)
             .post(json.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        enqueueWithLanFallback(url, request, timeoutMs, object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onResult(false, -1)
             }
@@ -386,7 +646,10 @@ object HttpUploader {
         onHit: (ip: String, devId: String, devName: String, port: Int) -> Unit,
         onAllFailed: () -> Unit
     ) {
-        val targets = lanIps.map { it.trim() }.filter { isPrivateLanIpv4(it) }.distinct()
+        val hasTailnet = hasActiveTailnetInterface()
+        val targets = lanIps.map { it.trim() }
+            .filter { isPrivateLanIpv4(it) || (hasTailnet && isTailnetIp(it)) }
+            .distinct()
         if (targets.isEmpty()) {
             onAllFailed()
             return
@@ -399,22 +662,36 @@ object HttpUploader {
                 var hitHere = false
                 try {
                     if (!matched.get()) {
+                        val url = "http://$ip:$httpPort/ping"
                         val req = Request.Builder()
-                            .url("http://$ip:$httpPort/ping")
+                            .url(url)
                             .get()
                             .build()
-                        fastLanProbeClient.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful) {
-                                val body = resp.body?.string() ?: ""
-                                val json = JSONObject(body)
-                                val version = json.optInt("v", 1)
-                                val devId = json.optString("device_id", "")
-                                val devName = json.optString("device_name", "Windows 电脑")
-                                val idMatches = expectedDeviceId.isEmpty() || devId.isEmpty() || devId == expectedDeviceId
-                                if (version >= 2 && idMatches && matched.compareAndSet(false, true)) {
-                                    hitHere = true
-                                    onHit(ip, devId.ifEmpty { expectedDeviceId }, devName, httpPort)
+                        val (probeClient, usedWifiBinding) = createLanProbeClientForUrl(url, 650L)
+                        val executeProbe: (OkHttpClient) -> Boolean = { client ->
+                            client.newCall(req).execute().use { resp ->
+                                if (resp.isSuccessful) {
+                                    val body = resp.body?.string() ?: ""
+                                    val json = JSONObject(body)
+                                    val version = json.optInt("v", 1)
+                                    val devId = json.optString("device_id", "")
+                                    val devName = json.optString("device_name", "Windows 电脑")
+                                    val idMatches = expectedDeviceId.isEmpty() || devId.isEmpty() || devId == expectedDeviceId
+                                    if (version >= 2 && idMatches && matched.compareAndSet(false, true)) {
+                                        hitHere = true
+                                        onHit(ip, devId.ifEmpty { expectedDeviceId }, devName, httpPort)
+                                    }
                                 }
+                                true
+                            }
+                        }
+                        try {
+                            executeProbe(probeClient)
+                        } catch (e: IOException) {
+                            if (usedWifiBinding && !matched.get()) {
+                                executeProbe(fastLanProbeClient)
+                            } else {
+                                throw e
                             }
                         }
                     }

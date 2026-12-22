@@ -1,24 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="primary">#121211</color>
-    <color name="primary_dark">#000000</color>
-    <color name="primary_pressed">#2B2A27</color>
+    <!-- 极净暖白纸面（默认亮色）设计令牌 -->
+    <color name="primary">#141413</color>
+    <color name="primary_dark">#0A0A09</color>
+    <color name="primary_pressed">#2C2C29</color>
+    <color name="on_primary">#FAF9F5</color>
     <color name="accent">#0D7A53</color>
-    <color name="bg_color">#FAF9F5</color>
+
+    <color name="bg_color">#F6F5F0</color>
     <color name="card_bg">#FFFFFF</color>
-    <color name="drawer_bg">#F7F6F1</color>
-    <color name="card_stroke">#E5E2D9</color>
-    <color name="card_stroke_strong">#D4D0C5</color>
-    <color name="surface_recessed">#F3F1EB</color>
-    <color name="chip_bg">#F1F0EC</color>
-    <color name="text_primary">#121211</color>
-    <color name="text_secondary">#4A4945</color>
-    <color name="text_muted">#84827B</color>
+    <color name="drawer_bg">#F2EFE7</color>
+    <color name="card_stroke">#E6E3DA</color>
+    <color name="card_stroke_strong">#D6D2C7</color>
+    <color name="divider_subtle">#ECE9E0</color>
+    <color name="surface_recessed">#EFECE3</color>
+    <color name="chip_bg">#EFECE3</color>
+
+    <color name="text_primary">#141413</color>
+    <color name="text_secondary">#6E6C66</color>
+    <color name="text_muted">#9C9990</color>
+
+    <!-- 通道与语义状态色 -->
     <color name="success_color">#0D7A53</color>
-    <color name="success_bg">#EAF6F0</color>
-    <color name="success_stroke">#B7E4D1</color>
+    <color name="success_bg">#E8F5EF</color>
+    <color name="success_stroke">#BDE3D1</color>
+
+    <color name="remote_color">#0284C7</color>
+    <color name="remote_bg">#E6F3FA</color>
+    <color name="remote_stroke">#BAE0F5</color>
+
     <color name="warning_color">#B87900</color>
-    <color name="warning_bg">#FEF8E7</color>
+    <color name="warning_bg">#FDF4E2</color>
+    <color name="warning_stroke">#EED6A3</color>
+
     <color name="danger_color">#B4422A</color>
-    <color name="danger_bg">#FDF1EE</color>
-    <color name="danger_stroke">#F2C6BC</color>
+    <color name="danger_bg">#FBECE8</color>
+    <color name="danger_stroke">#EFC4B9</color>
+
+    <!-- 动效流光、连接桥与控件色 -->
+    <color name="border_idle">#E6E3DA</color>
+    <color name="border_glow_lan">#0D7A53</color>
+    <color name="border_glow_lan_soft">#5AC19B</color>
+    <color name="border_glow_remote">#0284C7</color>
+    <color name="border_glow_remote_soft">#60BCEB</color>
+    <color name="border_glow_warn">#B87900</color>
+    <color name="border_glow_warn_soft">#E2B55A</color>
+    <color name="border_glow_error">#B4422A</color>
+
+    <color name="bridge_track">#E2DED3</color>
+    <color name="bridge_node_fill">#FFFFFF</color>
+    <color name="bridge_node_stroke">#D6D2C7</color>
+    <color name="bridge_badge_bg">#F6F5F0</color>
+
+    <color name="switch_track_off">#DDD9CE</color>
+    <color name="switch_thumb">#FFFFFF</color>
+    <color name="ripple_subtle">#14141413</color>
+    <color name="ripple_on_primary">#2EFAF9F5</color>
+    <color name="dock_scrim_start">#00F6F5F0</color>
+    <color name="dock_scrim_end">#F6F5F0</color>
+    <color name="sheet_handle">#D5D1C6</color>
 </resources>

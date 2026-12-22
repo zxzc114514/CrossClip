@@ -1,5 +1,6 @@
 # Rust desktop client
 rust_desktop/target/
+rust_desktop/.cargo/config.toml
 
 # Android project
 android/.gradle/

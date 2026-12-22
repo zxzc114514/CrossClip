@@ -4,11 +4,10 @@ import android.util.Log
 import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.util.DebugLogger
 import okhttp3.Call
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class SseClient(
@@ -34,16 +33,6 @@ class SseClient(
     @Volatile
     var currentUrl: String = ""
         private set
-
-    private val client = OkHttpClient.Builder()
-        .addNetworkInterceptor(HttpUploader.strictHttpsForPublicInterceptor)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .connectionPool(okhttp3.ConnectionPool(2, 2, TimeUnit.MINUTES))
-        .retryOnConnectionFailure(true)
-        .build()
 
     @Synchronized
     fun resetSeq(newSeq: Long = 0L, newBootId: String = "") {
@@ -128,17 +117,34 @@ class SseClient(
                         reqBuilder.header("Last-Event-ID", seqNow.toString())
                     }
 
-                    call = client.newCall(reqBuilder.build())
-                    currentCall = call
-                    response = call.execute()
-                    currentResponse = response
+                    val req = reqBuilder.build()
+                    val (sseClient, usedWifiBinding) = HttpUploader.createSseClientForUrl(baseEventsUrl, allowWifiBinding = true)
+                    val initialCall = sseClient.newCall(req)
+                    call = initialCall
+                    currentCall = initialCall
+                    val activeResponse = try {
+                        initialCall.execute()
+                    } catch (e: IOException) {
+                        if (usedWifiBinding && !isClosed && sessionGen.get() == myGen) {
+                            DebugLogger.log("SSE", "Wi-Fi 绑定 SSE 失败，回退普通 lanClient: ${e.message}")
+                            val (fallbackClient, _) = HttpUploader.createSseClientForUrl(baseEventsUrl, allowWifiBinding = false)
+                            val fallbackCall = fallbackClient.newCall(req)
+                            call = fallbackCall
+                            currentCall = fallbackCall
+                            fallbackCall.execute()
+                        } else {
+                            throw e
+                        }
+                    }
+                    response = activeResponse
+                    currentResponse = activeResponse
                     if (sessionGen.get() != myGen || isClosed) break
 
-                    if (response.isSuccessful) {
+                    if (activeResponse.isSuccessful) {
                         backoffMs = 1500L
                         onConnectionChanged(true)
                         DebugLogger.log("SSE", "v2 SSE 建立成功 ($finalUrl)")
-                        val source = response.body?.source()
+                        val source = activeResponse.body?.source()
                         if (source != null) {
                             while (!isClosed && sessionGen.get() == myGen && !source.exhausted()) {
                                 val line = try {
@@ -159,16 +165,16 @@ class SseClient(
                                 onConnectionChanged(false)
                             }
                         }
-                    } else if (response.code == 403) {
+                    } else if (activeResponse.code == 403) {
                         DebugLogger.log("SSE", "SSE 鉴权失败 (403)")
                         onAuthRejected?.invoke()
                         break
-                    } else if (response.code == 429) {
+                    } else if (activeResponse.code == 429) {
                         DebugLogger.log("SSE", "SSE 触发防爆破限流 (429)")
                         onRateLimited?.invoke()
                         break
                     } else {
-                        DebugLogger.log("SSE", "SSE 建立失败 HTTP ${response.code}")
+                        DebugLogger.log("SSE", "SSE 建立失败 HTTP ${activeResponse.code}")
                         if (!isClosed && sessionGen.get() == myGen) {
                             onConnectionChanged(false)
                         }

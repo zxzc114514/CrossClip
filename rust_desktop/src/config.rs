@@ -198,11 +198,11 @@ mod tests {
         let key = crate::crypto::generate_master_key();
         let uri = build_pairing_uri(
             &key,
-            "win_demo",
+            "win_7e30",
             "我的电脑",
             18236,
             Some("https://clip.example.com/"),
-            &["10.0.0.10".to_string(), "192.168.1.100".to_string()],
+            &["10.0.0.50".to_string(), "172.16.0.20".to_string()],
         );
         assert!(uri.starts_with("crossclip://pair?v=2&k="));
         assert!(uri.contains("&p=18236&r=https%3A%2F%2Fclip.example.com"));

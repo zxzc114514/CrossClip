@@ -11,8 +11,9 @@ android {
         applicationId = "com.crossclip.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 23
-        versionName = "2.0.0"
+        versionCode = 25
+        versionName = "2.1.1"
+        resourceConfigurations += listOf("zh", "en")
     }
 
     signingConfigs {
@@ -24,7 +25,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -51,7 +53,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
-    implementation("androidx.cardview:cardview:1.0.0")
 
     // Android Keystore 硬件保护加密存储
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

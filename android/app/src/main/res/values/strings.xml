@@ -1,13 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CrossClip</string>
-    <string name="title_permissions">权限与无感配置</string>
-    <string name="btn_clipboard_perm">1. 开启系统剪贴板读取 (始终允许)</string>
-    <string name="btn_battery_perm">2. 开启后台自启动 / 忽略电池优化</string>
-    <string name="title_config">配对与同步设置</string>
-    <string name="label_room_key">配对密钥 (需与电脑一致):</string>
-    <string name="label_auto_sync">开启双向自动互传</string>
-    <string name="btn_save_config">保存配置并重启服务</string>
-    <string name="btn_test_send">手动发送当前剪贴板到电脑</string>
     <string name="tile_label">发送剪贴板</string>
     <string name="process_text_label">发送至电脑</string>
+
+    <!-- 首页精简文案 -->
+    <string name="status_unpaired">未配对</string>
+    <string name="status_handshaking">握手中</string>
+    <string name="status_reconnecting">重连中</string>
+    <string name="status_key_expired">密钥失效</string>
+    <string name="status_rate_limited">已限流</string>
+    <string name="device_unpaired_title">未连接电脑</string>
+    <string name="device_unpaired_hint">扫码或粘贴链接配对</string>
+    <string name="action_scan_qr">扫码配对</string>
+    <string name="action_paste_link">粘贴链接</string>
+    <string name="action_push_clipboard">推送剪贴板 ↗</string>
+    <string name="bento_auto_sync">自动同步</string>
+    <string name="bento_auto_sync_on">双向实时</string>
+    <string name="bento_auto_sync_off">仅手动</string>
+    <string name="bento_daemon">Shizuku 授权</string>
+    <string name="section_recent_sync">最近同步</string>
+    <string name="recent_sync_empty">暂无记录</string>
 </resources>

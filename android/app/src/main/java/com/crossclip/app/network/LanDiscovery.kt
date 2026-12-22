@@ -6,6 +6,7 @@ import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -35,12 +36,11 @@ class LanDiscovery(
     @Volatile
     private var socket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
-    private val httpClient = OkHttpClient.Builder()
-        .addNetworkInterceptor(HttpUploader.strictHttpsForPublicInterceptor)
-        .followRedirects(false)
-        .followSslRedirects(false)
+    /** 复用 HttpUploader 共享根客户端（Proxy.NO_PROXY 跳过 HTTP 代理且共享连接池与 Dispatcher） */
+    private val httpClient: OkHttpClient = HttpUploader.lanClient.newBuilder()
         .connectTimeout(500, TimeUnit.MILLISECONDS)
         .readTimeout(500, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     @Volatile
@@ -263,22 +263,35 @@ class LanDiscovery(
 
     private fun probeIp(targetIp: String) {
         val portToProbe = currentHttpPort
+        val url = "http://$targetIp:$portToProbe/ping"
         try {
             val req = Request.Builder()
-                .url("http://$targetIp:$portToProbe/ping")
+                .url(url)
                 .get()
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val bodyStr = resp.body?.string() ?: ""
-                    val json = JSONObject(bodyStr)
-                    if (json.optInt("v", 1) < 2) return
-                    val devName = json.optString("device_name", "Windows 电脑")
-                    val devId = json.optString("device_id", "").ifEmpty { "pc_${targetIp.replace('.', '_')}" }
-                    val port = json.optInt("http_port", portToProbe)
-                    if (!devId.startsWith("android_") && devId != currentDeviceId) {
-                        onDeviceFound(devId, devName, targetIp, port)
+            val (probeClient, usedWifiBinding) = HttpUploader.createLanProbeClientForUrl(url, 500L)
+            val executeProbe: (OkHttpClient) -> Unit = { client ->
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val bodyStr = resp.body?.string() ?: ""
+                        val json = JSONObject(bodyStr)
+                        if (json.optInt("v", 1) < 2) return@use
+                        val devName = json.optString("device_name", "Windows 电脑")
+                        val devId = json.optString("device_id", "").ifEmpty { "pc_${targetIp.replace('.', '_')}" }
+                        val port = json.optInt("http_port", portToProbe)
+                        if (!devId.startsWith("android_") && devId != currentDeviceId) {
+                            onDeviceFound(devId, devName, targetIp, port)
+                        }
                     }
+                }
+            }
+            try {
+                executeProbe(probeClient)
+            } catch (e: IOException) {
+                if (usedWifiBinding) {
+                    executeProbe(httpClient)
+                } else {
+                    throw e
                 }
             }
         } catch (_: Exception) {}

@@ -685,7 +685,7 @@ pub fn start_http_server(
             }
         };
 
-        let pool = Arc::new(WorkerPool::new(16, WORKER_QUEUE_CAPACITY));
+        let pool = Arc::new(WorkerPool::new(4, WORKER_QUEUE_CAPACITY));
 
         for request in server.incoming_requests() {
             let secret_key_clone = secret_key.clone();

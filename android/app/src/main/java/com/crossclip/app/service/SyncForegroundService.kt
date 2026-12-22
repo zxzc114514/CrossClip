@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -21,6 +22,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -28,8 +30,6 @@ import com.crossclip.app.crypto.CryptoUtil
 import com.crossclip.app.network.AuthHandshakeResult
 import com.crossclip.app.network.HttpUploader
 import com.crossclip.app.network.LanDiscovery
-import com.crossclip.app.network.LocalHttpServer
-import com.crossclip.app.network.NsdHelper
 import com.crossclip.app.network.SseClient
 import com.crossclip.app.shizuku.ShizukuClipboardManager
 import com.crossclip.app.shizuku.ShizukuPrivilegeHelper
@@ -41,6 +41,7 @@ import com.crossclip.app.ui.MainActivity
 import com.crossclip.app.util.DebugLogger
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -57,6 +58,15 @@ class SyncForegroundService : Service() {
         var lastSeen: Long = System.currentTimeMillis()
     )
 
+    data class SyncHistoryItem(
+        val id: Long,
+        val isIncoming: Boolean,
+        val preview: String,     // 单行化且截断至最多 120 字符（把 \r\n\t 压为单空格），绝不存长文本
+        val totalLength: Int,    // 原文真实字符数
+        val fullText: String?,   // 仅当 totalLength <= 4096 时保留全文，超过 4096 必须为 null 防止大文本占内存
+        val timestampMs: Long
+    )
+
     data class ServiceSnapshot(
         val isPaired: Boolean,
         val connectionState: Int, // 0=未连接/搜索中, 1=已连接, 2=密钥失效(403), 3=限流(429), -1=握手中
@@ -71,7 +81,10 @@ class SyncForegroundService : Service() {
         val secureStorageReady: Boolean,
         val autoSync: Boolean,
         val lastSyncEvent: String,
-        val discoveredDevices: List<DiscoveredDevice>
+        val discoveredDevices: List<DiscoveredDevice>,
+        val lastRttMs: Long = -1L,
+        val recentHistory: List<SyncHistoryItem> = emptyList(),
+        val daemonConnected: Boolean = false
     )
 
     fun interface StateListener {
@@ -108,8 +121,13 @@ class SyncForegroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recentHashes = ArrayDeque<String>(50)
     private val inFlightHashes = HashSet<String>()
-    private val delayedReadRunnable180 = Runnable { readAndProcessLocalClipboard() }
-    private val delayedReadRunnable450 = Runnable { readAndProcessLocalClipboard() }
+    private val recentHistory = ArrayDeque<SyncHistoryItem>(3)
+    private val historyIdCounter = AtomicLong(0L)
+    private val delayedReadRunnable150 = Runnable {
+        workerExecutor.execute {
+            readAndProcessLocalClipboard()
+        }
+    }
     private val rateLimitRecoverRunnable = Runnable {
         workerExecutor.execute {
             if (connectionState == 3 && profile.isPaired()) {
@@ -122,9 +140,7 @@ class SyncForegroundService : Service() {
     }
 
     private lateinit var lanDiscovery: LanDiscovery
-    private lateinit var nsdHelper: NsdHelper
     private lateinit var sseClient: SseClient
-    private var localHttpServer: LocalHttpServer? = null
 
     private val discoveredDevices = java.util.concurrent.ConcurrentHashMap<String, DiscoveredDevice>()
     private val connectTokenCounter = AtomicLong(0)
@@ -150,14 +166,21 @@ class SyncForegroundService : Service() {
     private var lanUnreachableForCurrentNetwork = false
     @Volatile
     private var lastRemoteFallbackScheduledAt = 0L
+    @Volatile
+    private var lastDefaultNetwork: Network? = null
+    @Volatile
+    private var lastHttpProxyKey: String = ""
 
     private var deviceId: String = "android_phone"
     private var deviceName: String = "安卓手机"
+    @Volatile
     private var autoSync: Boolean = true
     @Volatile
     private var selfTestWriteInProgress = false
     @Volatile
     private var lastSyncEvent = "等待剪贴板变化"
+    @Volatile
+    private var lastRttMs: Long = -1L
 
     private var watchdogExecutor: ScheduledExecutorService? = null
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -187,11 +210,9 @@ class SyncForegroundService : Service() {
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
 
+        // 零轮询 Shizuku Binder 实时监听兜底（与 18240 独立守护双保险，重复事件由 recentHashes 自动去重）
         ShizukuClipboardManager.registerListener {
             DebugLogger.log("CLIP_SHIZUKU", "Shizuku 特权监听回调触发")
-            onLocalClipboardChanged()
-        }
-        ShizukuClipboardManager.startPolling {
             onLocalClipboardChanged()
         }
 
@@ -202,18 +223,22 @@ class SyncForegroundService : Service() {
             buildNotification(if (profile.isPaired()) "正在建立 256-bit 加密通道..." else "等待扫码配对电脑")
         )
 
-        // 受 256-bit X-IPC-Token 双向鉴权保护的纯回环 127.0.0.1:18237 守护回调服务
-        localHttpServer = LocalHttpServer(
-            port = 18237,
-            ipcToken = ipcToken,
-            onLocalDaemonClipReceived = { daemonClipText ->
-                DebugLogger.log("CLIP_DAEMON", "收到已鉴权 ClipShellDaemon 剪贴板变更")
-                onLocalClipboardTextDetected(daemonClipText, "ClipShellDaemon")
+        // 端口 18240 单条持久化回环二进制长连客户端（双向 HMAC-SHA256 挑战鉴权）
+        ShizukuPrivilegeHelper.startDaemonClient(
+            onClipPush = { daemonClipText ->
+                workerExecutor.execute {
+                    DebugLogger.log("CLIP_DAEMON", "收到 18240 鉴权长连剪贴板推送 (长度 ${daemonClipText.length})")
+                    onLocalClipboardTextDetected(daemonClipText, "ClipShellDaemon")
+                }
+            },
+            onConnectionChanged = { connected ->
+                DebugLogger.log("CLIP_DAEMON", "18240 独立守护长连状态变更: connected=$connected")
+                notifyStateListeners()
             }
         )
-        localHttpServer?.start()
 
         initNetwork()
+        HttpUploader.setWifiNetworkProvider { findUnderlyingWifiNetwork() }
         registerScreenStateReceiver()
         registerNetworkCallback()
         startLowPowerWatchdog()
@@ -242,7 +267,10 @@ class SyncForegroundService : Service() {
             secureStorageReady = pairingStore.isSecureStorageReady,
             autoSync = autoSync,
             lastSyncEvent = lastSyncEvent,
-            discoveredDevices = getDiscoveredDeviceList()
+            discoveredDevices = getDiscoveredDeviceList(),
+            lastRttMs = lastRttMs,
+            recentHistory = synchronized(recentHistory) { ArrayList(recentHistory) },
+            daemonConnected = ShizukuPrivilegeHelper.isDaemonConnected()
         )
     }
 
@@ -314,10 +342,18 @@ class SyncForegroundService : Service() {
             notifyStateListeners()
 
             val onWifi = isOnWifiOrEthernet()
+            val hasTailnet = HttpUploader.hasActiveTailnetInterface()
             val lanCandidates = buildLanCandidates(profile)
-            if (onWifi && lanCandidates.isNotEmpty()) {
+            val probeCandidates = if (onWifi) {
+                lanCandidates
+            } else if (hasTailnet) {
+                lanCandidates.filter { HttpUploader.isTailnetIp(it) }
+            } else {
+                emptyList()
+            }
+            if (probeCandidates.isNotEmpty()) {
                 HttpUploader.probeLanIpsParallel(
-                    lanIps = lanCandidates,
+                    lanIps = probeCandidates,
                     httpPort = profile.httpPort,
                     expectedDeviceId = profile.deviceId,
                     onHit = { ip, _, _, port ->
@@ -374,6 +410,7 @@ class SyncForegroundService : Service() {
             currentPcIp = ""
             currentBaseUrl = ""
             currentChannelMode = ""
+            lastRttMs = -1L
             discoveredDevices.clear()
             pairingStore.clearPairing()
             profile = pairingStore.loadProfile()
@@ -398,6 +435,7 @@ class SyncForegroundService : Service() {
             }
             currentBaseUrl = ""
             currentChannelMode = ""
+            lastRttMs = -1L
             mainHandler.post { updateNotification("已手动断开连接") }
             notifyStateListeners()
         }
@@ -421,14 +459,13 @@ class SyncForegroundService : Service() {
             currentPcIp = ""
             currentBaseUrl = ""
             currentChannelMode = ""
+            lastRttMs = -1L
             discoveredDevices.clear()
             notifyStateListeners()
 
             try {
-                nsdHelper.stopDiscovery()
                 lanDiscovery.stopDiscovery()
             } catch (_: Exception) {}
-            nsdHelper.startDiscovery()
             lanDiscovery.startDiscovery(deviceId, deviceName, buildLanCandidates(profile), profile.httpPort)
             if (profile.isPaired()) {
                 triggerFastReconnect("用户手动刷新", preferRemoteImmediately = !isOnWifiOrEthernet())
@@ -437,10 +474,13 @@ class SyncForegroundService : Service() {
     }
 
     private fun buildLanCandidates(prof: PairingProfile): List<String> {
+        val hasTailnet = HttpUploader.hasActiveTailnetInterface()
         val list = mutableListOf<String>()
         if (prof.lastSavedPcIp.isNotEmpty()) list.add(prof.lastSavedPcIp)
         list.addAll(prof.lanIps)
-        return list.filter { HttpUploader.isPrivateLanIpv4(it) }.distinct()
+        return list.filter {
+            HttpUploader.isPrivateLanIpv4(it) || (hasTailnet && HttpUploader.isTailnetIp(it))
+        }.distinct()
     }
 
     /**
@@ -476,6 +516,7 @@ class SyncForegroundService : Service() {
             }
             currentBaseUrl = ""
             currentChannelMode = ""
+            lastRttMs = -1L
 
             if (statusCode == 403) {
                 connectionState = 2
@@ -496,7 +537,11 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private fun resetChannelAndReconnect(reason: String, preferRemoteImmediately: Boolean = false) {
+    private fun resetChannelAndReconnect(
+        reason: String,
+        preferRemoteImmediately: Boolean = false,
+        forceRemote: Boolean = false
+    ) {
         workerExecutor.execute {
             if (connectionState == 2 || connectionState == 3) return@execute
             connectTokenCounter.incrementAndGet()
@@ -512,19 +557,68 @@ class SyncForegroundService : Service() {
             currentBaseUrl = ""
             currentChannelMode = ""
             notifyStateListeners()
-            triggerFastReconnect(reason, preferRemoteImmediately = preferRemoteImmediately)
+            triggerFastReconnect(reason, preferRemoteImmediately = preferRemoteImmediately, forceRemote = forceRemote)
         }
     }
 
     private fun isOnWifiOrEthernet(): Boolean {
         return try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val activeNet = cm.activeNetwork
+            val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
+            if (activeCaps != null &&
+                (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            ) {
+                return true
+            }
+            // VPN 叠加在 Wi-Fi/以太网之上时，activeNetwork 可能仅携带 TRANSPORT_VPN，需核对底层非 VPN 网络
+            val isVpnActive = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            if (activeNet == null || isVpnActive) {
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                    ) {
+                        return true
+                    }
+                }
+            }
+            false
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun findUnderlyingWifiNetwork(): Network? {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            val activeNet = cm.activeNetwork
+            val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
+            if (activeNet != null && activeCaps != null &&
+                !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            ) {
+                return activeNet
+            }
+            if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                    ) {
+                        return net
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -539,29 +633,68 @@ class SyncForegroundService : Service() {
         }
     }
 
-    fun triggerFastReconnect(reason: String, preferRemoteImmediately: Boolean = false) {
+    private fun probeCurrentEndpointFast(reason: String, fallbackPreferRemote: Boolean) {
+        val activeUrl = currentBaseUrl
+        if (activeUrl.isEmpty() || connectionState != 1 || !profile.isPaired()) return
+        val activeIsRemote = HttpUploader.isRemoteBaseUrl(activeUrl)
+        val probeStart = SystemClock.elapsedRealtime()
+        HttpUploader.checkEndpointAlive(
+            baseUrl = activeUrl,
+            secretKey = profile.secretKey,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            timeoutMs = 2000L
+        ) { ok, code ->
+            val rtt = (SystemClock.elapsedRealtime() - probeStart).coerceAtLeast(1L)
+            workerExecutor.execute {
+                if (activeUrl != currentBaseUrl) return@execute
+                if (code == 403 || code == 429) {
+                    handleAuthOrRateError(activeIsRemote, code, profile.secretKey)
+                } else if (ok) {
+                    lastRttMs = rtt
+                    notifyStateListeners()
+                } else {
+                    resetChannelAndReconnect(reason, preferRemoteImmediately = fallbackPreferRemote)
+                }
+            }
+        }
+    }
+
+    fun triggerFastReconnect(
+        reason: String,
+        preferRemoteImmediately: Boolean = false,
+        forceRemote: Boolean = false
+    ) {
         workerExecutor.execute {
             val prof = profile
             if (!prof.isPaired() || connectionState == 1 || connectionState == 2 || connectionState == 3) {
                 return@execute
             }
             val onWifi = isOnWifiOrEthernet()
+            val hasTailnet = HttpUploader.hasActiveTailnetInterface()
             val lanCandidates = buildLanCandidates(prof)
+            val tailnetCandidates = if (hasTailnet) lanCandidates.filter { HttpUploader.isTailnetIp(it) } else emptyList()
+            val probeCandidates = if (onWifi) lanCandidates else tailnetCandidates
             DebugLogger.log(
                 "FAST_RECONNECT",
-                "触发双通道重连 ($reason): onWifi=$onWifi, lanUnreachable=$lanUnreachableForCurrentNetwork, lanCandidates=$lanCandidates"
+                "触发双通道重连 ($reason): onWifi=$onWifi, hasTailnet=$hasTailnet, lanUnreachable=$lanUnreachableForCurrentNetwork, candidates=$probeCandidates"
             )
 
-            if (!onWifi || preferRemoteImmediately || (lanUnreachableForCurrentNetwork && prof.remoteUrl.isNotEmpty())) {
+            val shouldGoRemoteDirectly = forceRemote ||
+                (lanUnreachableForCurrentNetwork && prof.remoteUrl.isNotEmpty()) ||
+                (probeCandidates.isEmpty() && (!onWifi || preferRemoteImmediately)) ||
+                (preferRemoteImmediately && !hasTailnet && prof.remoteUrl.isNotEmpty())
+
+            if (shouldGoRemoteDirectly) {
                 if (prof.remoteUrl.isNotEmpty() && !(connectionState == -1 && pendingBaseUrl == prof.remoteUrl)) {
                     connectToEndpointInternal(prof.remoteUrl, prof.secretKey, isAuto = true, callback = null)
                 }
                 return@execute
             }
 
-            if (lanCandidates.isNotEmpty()) {
+            if (probeCandidates.isNotEmpty()) {
                 HttpUploader.probeLanIpsParallel(
-                    lanIps = lanCandidates,
+                    lanIps = probeCandidates,
                     httpPort = prof.httpPort,
                     expectedDeviceId = prof.deviceId,
                     onHit = { ip, _, _, port ->
@@ -572,11 +705,23 @@ class SyncForegroundService : Service() {
                             }
                         }
                     },
-                    onAllFailed = {}
+                    onAllFailed = {
+                        workerExecutor.execute {
+                            val latestProf = profile
+                            if (connectionState != 1 && connectionState != 2 && connectionState != 3
+                                && latestProf.isPaired() && latestProf.remoteUrl.isNotEmpty()
+                                && !(connectionState == -1 && pendingBaseUrl == latestProf.remoteUrl)
+                            ) {
+                                lanUnreachableForCurrentNetwork = true
+                                DebugLogger.log("FAST_RECONNECT", "候选直连全部失败，0ms 无缝切公网保通")
+                                connectToEndpointInternal(latestProf.remoteUrl, latestProf.secretKey, isAuto = true, callback = null)
+                            }
+                        }
+                    }
                 )
             }
 
-            if (::lanDiscovery.isInitialized) {
+            if (onWifi && ::lanDiscovery.isInitialized) {
                 lanDiscovery.requestImmediateScan(lanCandidates, prof.httpPort)
             }
 
@@ -591,7 +736,7 @@ class SyncForegroundService : Service() {
                                 && latestProf.isPaired() && latestProf.remoteUrl.isNotEmpty()
                                 && !(connectionState == -1 && pendingBaseUrl == latestProf.remoteUrl)
                             ) {
-                                DebugLogger.log("FAST_RECONNECT", "局域网 1.5s 未命中，无缝切公网保通")
+                                DebugLogger.log("FAST_RECONNECT", "局域网 1.5s 兜底未命中，无缝切公网保通")
                                 connectToEndpointInternal(latestProf.remoteUrl, latestProf.secretKey, isAuto = true, callback = null)
                             }
                         }
@@ -602,30 +747,38 @@ class SyncForegroundService : Service() {
     }
 
     private fun attemptSilentLanUpgrade(lanIps: List<String>, httpPort: Int, targetDeviceId: String) {
-        if (!isOnWifiOrEthernet() || currentChannelMode != "REMOTE" || connectionState != 1) return
-        if (lanUnreachableForCurrentNetwork || lanIps.isEmpty()) return
+        val onWifi = isOnWifiOrEthernet()
+        val hasTailnet = HttpUploader.hasActiveTailnetInterface()
+        if ((!onWifi && !hasTailnet) || currentChannelMode != "REMOTE" || connectionState != 1) return
+        val candidates = if (onWifi) {
+            lanIps.filter { HttpUploader.isPrivateLanIpv4(it) || (hasTailnet && HttpUploader.isTailnetIp(it)) }.distinct()
+        } else {
+            lanIps.filter { HttpUploader.isTailnetIp(it) }.distinct()
+        }
+        if (lanUnreachableForCurrentNetwork || candidates.isEmpty()) return
         if (!lanUpgradeInFlight.compareAndSet(false, true)) return
 
-        DebugLogger.log("LAN_UPGRADE", "公网引导收到实时内网坐标 $lanIps，开始精准单点探活升回 LAN")
+        DebugLogger.log("LAN_UPGRADE", "公网引导收到实时内网/Tailnet坐标 $candidates，开始精准单点探活升回直连")
         HttpUploader.probeLanIpsParallel(
-            lanIps = lanIps,
+            lanIps = candidates,
             httpPort = httpPort,
             expectedDeviceId = targetDeviceId,
             onHit = { ip, _, devName, port ->
                 workerExecutor.execute {
-                    if (connectionState != 1 || currentChannelMode != "REMOTE" || !isOnWifiOrEthernet()) {
+                    val allowNow = isOnWifiOrEthernet() || (HttpUploader.hasActiveTailnetInterface() && HttpUploader.isTailnetIp(ip))
+                    if (connectionState != 1 || currentChannelMode != "REMOTE" || !allowNow) {
                         lanUpgradeInFlight.set(false)
                         return@execute
                     }
                     val lanBase = HttpUploader.normalizeBaseUrl(ip, port)
-                    DebugLogger.log("LAN_UPGRADE", "精准探活命中 $lanBase，静默热切回局域网直连")
+                    DebugLogger.log("LAN_UPGRADE", "精准探活命中 $lanBase，静默热切回直连")
                     hotSwitchToLan(lanBase, ip, port, devName)
                 }
             },
             onAllFailed = {
                 lanUpgradeInFlight.set(false)
                 lanUnreachableForCurrentNetwork = true
-                DebugLogger.log("LAN_UPGRADE", "内网坐标不可达（疑似 AP 隔离），安静停留 256-bit 加密公网通道")
+                DebugLogger.log("LAN_UPGRADE", "内网/Tailnet坐标不可达，安静停留 256-bit 加密公网通道")
                 notifyStateListeners()
             }
         )
@@ -638,11 +791,14 @@ class SyncForegroundService : Service() {
             return
         }
         val token = connectTokenCounter.incrementAndGet()
+        val handshakeStart = SystemClock.elapsedRealtime()
         HttpUploader.verifyAuthByUrl(lanBase, prof.secretKey, deviceId, deviceName) { res ->
+            val rtt = (SystemClock.elapsedRealtime() - handshakeStart).coerceAtLeast(1L)
             workerExecutor.execute {
                 lanUpgradeInFlight.set(false)
                 if (token != connectTokenCounter.get()) return@execute
                 if (res.success) {
+                    lastRttMs = rtt
                     applyHandshakeSuccess(lanBase, isRemote = false, res = res, fallbackName = fallbackName, overrideIp = ip, overridePort = port)
                 } else {
                     DebugLogger.log("LAN_UPGRADE", "局域网热切握手失败 (${res.statusCode})，继续保持公网加密连接")
@@ -673,12 +829,15 @@ class SyncForegroundService : Service() {
         connectionState = -1
         notifyStateListeners()
 
+        val handshakeStart = SystemClock.elapsedRealtime()
         HttpUploader.verifyAuthByUrl(normalized, secretKey, deviceId, deviceName) { res ->
+            val rtt = (SystemClock.elapsedRealtime() - handshakeStart).coerceAtLeast(1L)
             workerExecutor.execute {
                 if (token != connectTokenCounter.get()) return@execute
                 pendingBaseUrl = ""
                 when {
                     res.success -> {
+                        lastRttMs = rtt
                         applyHandshakeSuccess(normalized, isRemote, res)
                         mainHandler.post { callback?.invoke(true, 200, profile.deviceName) }
                     }
@@ -766,7 +925,7 @@ class SyncForegroundService : Service() {
         )
         notifyStateListeners()
 
-        if (isRemote && res.lanIps.isNotEmpty() && isOnWifiOrEthernet()) {
+        if (isRemote && res.lanIps.isNotEmpty() && (isOnWifiOrEthernet() || HttpUploader.hasActiveTailnetInterface())) {
             attemptSilentLanUpgrade(res.lanIps, finalPort, finalDevId)
         }
     }
@@ -774,40 +933,67 @@ class SyncForegroundService : Service() {
     private fun registerNetworkCallback() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            lastDefaultNetwork = cm.activeNetwork
+            lastHttpProxyKey = try {
+                cm.activeNetwork?.let { cm.getLinkProperties(it)?.httpProxy?.let { p -> "${p.host}:${p.port}" } } ?: ""
+            } catch (_: Exception) {
+                ""
+            }
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    val networkChanged = lastDefaultNetwork != network
+                    lastDefaultNetwork = network
+                    try {
+                        val proxyKey = cm.getLinkProperties(network)?.httpProxy?.let { "${it.host}:${it.port}" } ?: ""
+                        lastHttpProxyKey = proxyKey
+                    } catch (_: Exception) {}
+                    if (networkChanged) {
+                        DebugLogger.log("NET_CALLBACK", "默认网络切换（含 VPN 开关），驱逐旧空闲连接")
+                        HttpUploader.evictAllConnections()
+                    }
                     val onWifi = isOnWifiOrEthernet()
                     lanUnreachableForCurrentNetwork = false
                     workerExecutor.execute {
                         if (!profile.isPaired() || connectionState == 2 || connectionState == 3) return@execute
                         if (connectionState == 1 && currentBaseUrl.isNotEmpty()) {
-                            if (onWifi && currentChannelMode == "REMOTE" && profile.lanIps.isNotEmpty()) {
+                            if ((onWifi || HttpUploader.hasActiveTailnetInterface()) && currentChannelMode == "REMOTE" && profile.lanIps.isNotEmpty()) {
                                 attemptSilentLanUpgrade(profile.lanIps, profile.httpPort, profile.deviceId)
                             }
-                            val activeUrl = currentBaseUrl
-                            val activeIsRemote = HttpUploader.isRemoteBaseUrl(activeUrl)
-                            HttpUploader.checkEndpointAlive(activeUrl, profile.secretKey, deviceId, deviceName) { ok, code ->
-                                workerExecutor.execute {
-                                    if (activeUrl != currentBaseUrl) return@execute
-                                    if (code == 403 || code == 429) {
-                                        handleAuthOrRateError(activeIsRemote, code, profile.secretKey)
-                                    } else if (!ok) {
-                                        resetChannelAndReconnect("网络切换原通道失活", preferRemoteImmediately = !isOnWifiOrEthernet())
-                                    }
-                                }
-                            }
+                            probeCurrentEndpointFast("网络切换原通道失活", !isOnWifiOrEthernet())
                         } else if (connectionState == 0) {
                             triggerFastReconnect("网络恢复", preferRemoteImmediately = !onWifi)
                         }
                     }
                 }
 
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (lastDefaultNetwork != null && network != lastDefaultNetwork) return
+                    val proxyKey = linkProperties.httpProxy?.let { "${it.host}:${it.port}" } ?: ""
+                    if (proxyKey != lastHttpProxyKey) {
+                        val prevProxy = lastHttpProxyKey
+                        lastHttpProxyKey = proxyKey
+                        DebugLogger.log("NET_CALLBACK", "HTTP 代理变化: '$prevProxy' -> '$proxyKey'，驱逐空闲连接并 2s 探活")
+                        HttpUploader.evictAllConnections()
+                        workerExecutor.execute {
+                            if (!profile.isPaired() || connectionState == 2 || connectionState == 3) return@execute
+                            if (connectionState == 1 && currentBaseUrl.isNotEmpty()) {
+                                probeCurrentEndpointFast("HTTP 代理切换原通道失活", !isOnWifiOrEthernet())
+                            } else if (connectionState == 0) {
+                                triggerFastReconnect("HTTP 代理切换", preferRemoteImmediately = !isOnWifiOrEthernet())
+                            }
+                        }
+                    }
+                }
+
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    if (lastDefaultNetwork != null && network != lastDefaultNetwork) return
+                    val hasWifi = isOnWifiOrEthernet()
                     val hasCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    val isTailnetActive = HttpUploader.isTailnetIp(HttpUploader.displayHost(currentBaseUrl).substringBefore(':'))
                     if (hasCell && !hasWifi && connectionState == 1 && currentChannelMode == "LAN" && profile.remoteUrl.isNotEmpty()) {
-                        resetChannelAndReconnect("切蜂窝流量秒切公网", preferRemoteImmediately = true)
+                        if (!(isTailnetActive && HttpUploader.hasActiveTailnetInterface())) {
+                            resetChannelAndReconnect("切蜂窝流量秒切公网", preferRemoteImmediately = true)
+                        }
                     }
                 }
 
@@ -820,7 +1006,10 @@ class SyncForegroundService : Service() {
                             if (tokenAtLost != connectTokenCounter.get()) return@execute
                             if (!profile.isPaired() || connectionState == 2 || connectionState == 3) return@execute
                             if (hasActiveInternet()) {
-                                if (currentChannelMode == "LAN" || connectionState != 1) {
+                                val isTailnetActive = HttpUploader.isTailnetIp(HttpUploader.displayHost(currentBaseUrl).substringBefore(':'))
+                                if (isTailnetActive && HttpUploader.hasActiveTailnetInterface() && connectionState == 1) {
+                                    probeCurrentEndpointFast("网络变化后 Tailnet 通道失活", !isOnWifiOrEthernet())
+                                } else if (currentChannelMode == "LAN" || connectionState != 1) {
                                     resetChannelAndReconnect("原网断开切换备选网络", preferRemoteImmediately = !isOnWifiOrEthernet())
                                 }
                             } else {
@@ -832,6 +1021,7 @@ class SyncForegroundService : Service() {
                                 if (::lanDiscovery.isInitialized) lanDiscovery.isConnected = false
                                 currentBaseUrl = ""
                                 currentChannelMode = ""
+                                lastRttMs = -1L
                                 mainHandler.post { updateNotification("网络已断开，等待网络恢复...") }
                                 notifyStateListeners()
                             }
@@ -888,7 +1078,18 @@ class SyncForegroundService : Service() {
                         if (connectionState == 1) connectionState = 0
                         if (::lanDiscovery.isInitialized) lanDiscovery.isConnected = false
                         if (profile.isPaired() && connectionState != 2 && connectionState != 3 && wasLan && profile.remoteUrl.isNotEmpty()) {
-                            resetChannelAndReconnect("局域网 SSE 断开切公网", preferRemoteImmediately = true)
+                            connectTokenCounter.incrementAndGet()
+                            pendingBaseUrl = ""
+                            lanUpgradeInFlight.set(false)
+                            if (::sseClient.isInitialized) sseClient.disconnect(notifyChange = false)
+                            connectionState = 0
+                            if (::lanDiscovery.isInitialized) lanDiscovery.isConnected = false
+                            currentBaseUrl = ""
+                            currentChannelMode = ""
+                            notifyStateListeners()
+                            triggerFastReconnect("局域网 SSE 断开切公网", preferRemoteImmediately = true, forceRemote = true)
+                            mainHandler.post { updateNotification("正在自动重连电脑...") }
+                            return@execute
                         }
                     }
                     val modeTag = if (currentChannelMode == "REMOTE") "公网加密" else "局域网直连"
@@ -906,13 +1107,6 @@ class SyncForegroundService : Service() {
                 handleAuthOrRateError(isRemote, 429, profile.secretKey)
             }
         )
-
-        nsdHelper = NsdHelper(
-            this,
-            onDeviceFound = { devId, name, ip, port -> onDeviceDiscovered(devId, name, ip, port) },
-            onDeviceLost = { _ -> }
-        )
-        nsdHelper.startDiscovery()
 
         lanDiscovery = LanDiscovery(this) { devId, name, ip, httpPort ->
             onDeviceDiscovered(devId, name, ip, httpPort)
@@ -1001,17 +1195,128 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private fun onLocalClipboardChanged() {
-        if (!autoSync || selfTestWriteInProgress) return
-        readAndProcessLocalClipboard()
-        mainHandler.removeCallbacks(delayedReadRunnable180)
-        mainHandler.removeCallbacks(delayedReadRunnable450)
-        mainHandler.postDelayed(delayedReadRunnable180, 180L)
-        mainHandler.postDelayed(delayedReadRunnable450, 450L)
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        autoSync = enabled
+        getSharedPreferences("cross_clip_config", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("auto_sync", enabled)
+            .apply()
+        notifyStateListeners()
     }
 
-    private fun readAndProcessLocalClipboard() {
+    fun requestGracefulShutdown() {
+        DebugLogger.log("SVC_LIFECYCLE", "收到优雅暂停请求，通知 18240 守护进程暂停自动拉活")
+        ShizukuPrivilegeHelper.sendGracefulShutdown()
+        notifyStateListeners()
+    }
+
+    fun resendHistoryItem(
+        item: SyncHistoryItem,
+        callback: ((success: Boolean, message: String) -> Unit)? = null
+    ) {
+        val full = item.fullText
+        if (full.isNullOrEmpty()) {
+            val msg = "超长文本仅存摘要，请重新复制后再发送"
+            mainHandler.post {
+                if (callback != null) {
+                    callback.invoke(false, msg)
+                } else {
+                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        sendTextManualInternal(
+            text = full,
+            showToastWhenNoCallback = (callback == null),
+            callback = callback
+        )
+    }
+
+    private fun buildHistoryPreview(text: String): String {
+        val sb = StringBuilder(minOf(text.length, 120))
+        var prevSpace = true
+        var i = 0
+        while (i < text.length && sb.length < 120) {
+            val ch = text[i++]
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+                if (!prevSpace) {
+                    sb.append(' ')
+                    prevSpace = true
+                }
+            } else {
+                sb.append(ch)
+                prevSpace = false
+            }
+        }
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+            sb.setLength(sb.length - 1)
+        }
+        return sb.toString()
+    }
+
+    private fun recordSyncHistory(isIncoming: Boolean, text: String) {
+        if (text.isEmpty()) return
+        val item = SyncHistoryItem(
+            id = historyIdCounter.incrementAndGet(),
+            isIncoming = isIncoming,
+            preview = buildHistoryPreview(text),
+            totalLength = text.length,
+            fullText = if (text.length <= 4096) text else null,
+            timestampMs = System.currentTimeMillis()
+        )
+        synchronized(recentHistory) {
+            recentHistory.addFirst(item)
+            while (recentHistory.size > 3) {
+                recentHistory.removeLast()
+            }
+        }
+    }
+
+    private fun readSystemPrimaryClipSafe(): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return try {
+                ShizukuClipboardManager.extractTextFromClipData(clipboardManager.primaryClip)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        val latch = CountDownLatch(1)
+        var text: String? = null
+        mainHandler.post {
+            try {
+                text = ShizukuClipboardManager.extractTextFromClipData(clipboardManager.primaryClip)
+            } catch (_: Throwable) {
+                text = null
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
+        return text
+    }
+
+    private fun onLocalClipboardChanged() {
         if (!autoSync || selfTestWriteInProgress) return
+        val fallbackOnMain = if (Looper.myLooper() == Looper.getMainLooper()) {
+            readSystemPrimaryClipSafe()
+        } else {
+            null
+        }
+        workerExecutor.execute {
+            val gotNewContent = readAndProcessLocalClipboard(fallbackOnMain)
+            mainHandler.removeCallbacks(delayedReadRunnable150)
+            // 仅当首次读出为空或哈希命中已有记录（疑似源 App 未写完旧值）时，延迟 150ms 补读 1 次
+            if (!gotNewContent) {
+                mainHandler.postDelayed(delayedReadRunnable150, 150L)
+            }
+        }
+    }
+
+    private fun readAndProcessLocalClipboard(preReadSystemText: String? = null): Boolean {
+        if (!autoSync || selfTestWriteInProgress) return false
         try {
             var text: String? = null
             var readSource = "none"
@@ -1020,25 +1325,25 @@ class SyncForegroundService : Service() {
                 readSource = if (ShizukuClipboardManager.isDaemonAliveOnly()) "ClipShellDaemon" else "Shizuku"
             }
             if (text.isNullOrEmpty()) {
-                val clip = clipboardManager.primaryClip
-                text = ShizukuClipboardManager.extractTextFromClipData(clip)
+                text = preReadSystemText ?: readSystemPrimaryClipSafe()
                 if (!text.isNullOrEmpty()) readSource = "SystemClip"
             }
             if (!text.isNullOrEmpty()) {
-                onLocalClipboardTextDetected(text, readSource)
+                return onLocalClipboardTextDetected(text, readSource)
             }
         } catch (e: Exception) {
             DebugLogger.log("CLIP_DETECT", "读取剪贴板异常: ${e.message}")
         }
+        return false
     }
 
-    private fun onLocalClipboardTextDetected(text: String, readSource: String, retryAttempt: Int = 0) {
-        if (!autoSync || selfTestWriteInProgress || text.isEmpty()) return
-        if (text.trim().startsWith("crossclip://pair?", ignoreCase = true)) return
+    private fun onLocalClipboardTextDetected(text: String, readSource: String, retryAttempt: Int = 0): Boolean {
+        if (!autoSync || selfTestWriteInProgress || text.isEmpty()) return false
+        if (text.trim().startsWith("crossclip://pair?", ignoreCase = true)) return true
 
         val hash = CryptoUtil.computeHash(text)
         synchronized(recentHashes) {
-            if (recentHashes.contains(hash) || inFlightHashes.contains(hash)) return
+            if (recentHashes.contains(hash) || inFlightHashes.contains(hash)) return false
             inFlightHashes.add(hash)
         }
         lastSyncEvent = "手机复制 · ${text.length} 字"
@@ -1054,22 +1359,33 @@ class SyncForegroundService : Service() {
                     }
                 }
             }
+            if (success) {
+                recordSyncHistory(isIncoming = false, text = text)
+                lastSyncEvent = "手机复制 · ${text.length} 字"
+                notifyStateListeners()
+                return@doBroadcastText
+            }
             if (code == 403 || code == 429) {
                 handleAuthOrRateError(fromRemote, code, profile.secretKey)
                 return@doBroadcastText
             }
-            if (!success) {
-                if (profile.isPaired() && connectionState != 2 && connectionState != 3) {
-                    resetChannelAndReconnect("同步未送达自愈", preferRemoteImmediately = profile.remoteUrl.isNotEmpty())
-                }
-                if (retryAttempt < 2) {
-                    val delayMs = if (retryAttempt == 0) 800L else 2200L
-                    mainHandler.postDelayed({
+            if (profile.isPaired() && connectionState != 2 && connectionState != 3) {
+                resetChannelAndReconnect(
+                    "同步未送达自愈",
+                    preferRemoteImmediately = profile.remoteUrl.isNotEmpty(),
+                    forceRemote = profile.remoteUrl.isNotEmpty()
+                )
+            }
+            if (retryAttempt < 2) {
+                val delayMs = if (retryAttempt == 0) 800L else 2200L
+                mainHandler.postDelayed({
+                    workerExecutor.execute {
                         onLocalClipboardTextDetected(text, "$readSource-Retry${retryAttempt + 1}", retryAttempt + 1)
-                    }, delayMs)
-                }
+                    }
+                }, delayMs)
             }
         }
+        return true
     }
 
     private fun doBroadcastText(text: String, onComplete: ((Boolean, Int, Boolean) -> Unit)? = null) {
@@ -1085,17 +1401,27 @@ class SyncForegroundService : Service() {
             return
         }
         val primaryIsRemote = HttpUploader.isRemoteBaseUrl(primaryUrl)
+        val primaryStart = SystemClock.elapsedRealtime()
         HttpUploader.sendClipboardByUrl(primaryUrl, text, deviceId, prof.secretKey) { success, code ->
-            if (!success && code != 403 && code != 429 && !primaryIsRemote && prof.remoteUrl.isNotEmpty()) {
+            val primaryRtt = (SystemClock.elapsedRealtime() - primaryStart).coerceAtLeast(1L)
+            if (success) {
+                lastRttMs = primaryRtt
+                onComplete?.invoke(true, code, primaryIsRemote)
+            } else if (code != 403 && code != 429 && !primaryIsRemote && prof.remoteUrl.isNotEmpty()) {
                 DebugLogger.log("SVC_SEND", "局域网发送失败，公网应急补发")
+                val fallbackStart = SystemClock.elapsedRealtime()
                 HttpUploader.sendClipboardByUrl(prof.remoteUrl, text, deviceId, prof.secretKey) { fallbackOk, fbCode ->
-                    if (fallbackOk && currentChannelMode == "LAN") {
-                        resetChannelAndReconnect("局域网发送失效切公网", preferRemoteImmediately = true)
+                    val fallbackRtt = (SystemClock.elapsedRealtime() - fallbackStart).coerceAtLeast(1L)
+                    if (fallbackOk) {
+                        lastRttMs = fallbackRtt
+                        if (currentChannelMode == "LAN") {
+                            resetChannelAndReconnect("局域网发送失效切公网", preferRemoteImmediately = true, forceRemote = true)
+                        }
                     }
                     onComplete?.invoke(fallbackOk, fbCode, true)
                 }
             } else {
-                onComplete?.invoke(success, code, primaryIsRemote)
+                onComplete?.invoke(false, code, primaryIsRemote)
             }
         }
     }
@@ -1104,94 +1430,165 @@ class SyncForegroundService : Service() {
         acquireTransientWakeLock(3000L)
         suppressNextSyncForText(text)
         lastSyncEvent = "已同步电脑 · ${text.length} 字"
+        recordSyncHistory(isIncoming = true, text = text)
         notifyStateListeners()
 
-        mainHandler.post {
-            if (ShizukuClipboardManager.isReady()) {
-                if (ShizukuClipboardManager.writeClipboard(text)) {
-                    DebugLogger.log("CLIP_WRITE", "Shizuku 静默写入成功")
-                    return@post
+        // 彻底在后台线程执行特权写入（18240 二进制长连 / Binder 兜底），绝不在主线程做任何 Socket/Binder I/O
+        workerExecutor.execute {
+            val privilegedOk = try {
+                if (ShizukuClipboardManager.isReady()) {
+                    ShizukuClipboardManager.writeClipboard(text)
+                } else {
+                    false
                 }
+            } catch (e: Throwable) {
+                DebugLogger.log("CLIP_WRITE", "特权写入异常: ${e.message}")
+                false
             }
-            try {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("CrossClip", text))
-            } catch (e: Exception) {
-                DebugLogger.log("CLIP_WRITE", "普通 setPrimaryClip 异常: ${e.message}")
+            if (privilegedOk) {
+                DebugLogger.log("CLIP_WRITE", "特权静默写入成功 (长度 ${text.length})")
+                return@execute
+            }
+            mainHandler.post {
+                try {
+                    clipboardManager.setPrimaryClip(ClipData.newPlainText("CrossClip", text))
+                } catch (e: Exception) {
+                    DebugLogger.log("CLIP_WRITE", "普通 setPrimaryClip 异常: ${e.message}")
+                }
             }
         }
     }
 
     fun sendTextManual(text: String, callback: ((Boolean) -> Unit)? = null) {
         if (text.isEmpty()) return
+        sendTextManualInternal(
+            text = text,
+            showToastWhenNoCallback = true
+        ) { ok, _ ->
+            callback?.invoke(ok)
+        }
+    }
+
+    private fun sendTextManualInternal(
+        text: String,
+        showToastWhenNoCallback: Boolean,
+        retryRemaining: Int = 1,
+        callback: ((success: Boolean, message: String) -> Unit)? = null
+    ) {
+        if (text.isEmpty()) {
+            deliverManualResult(false, "发送内容为空", showToastWhenNoCallback, callback)
+            return
+        }
         if (text.trim().startsWith("crossclip://pair?", ignoreCase = true)) {
-            mainHandler.post {
-                Toast.makeText(applicationContext, "安全拦截：禁止向外同步配对链接", Toast.LENGTH_SHORT).show()
-            }
-            callback?.invoke(false)
+            deliverManualResult(false, "安全拦截：禁止向外同步配对链接", showToastWhenNoCallback, callback)
             return
         }
         val prof = profile
         val targetUrl = currentBaseUrl.ifEmpty { prof.remoteUrl }
         if (!prof.isPaired() || targetUrl.isEmpty()) {
-            mainHandler.post {
-                Toast.makeText(applicationContext, "尚未配对电脑，请先扫码配对", Toast.LENGTH_SHORT).show()
-            }
-            callback?.invoke(false)
+            deliverManualResult(false, "尚未配对电脑，请先扫码配对", showToastWhenNoCallback, callback)
             return
         }
+
         val targetIsRemote = HttpUploader.isRemoteBaseUrl(targetUrl)
+        val primaryStart = SystemClock.elapsedRealtime()
         HttpUploader.sendClipboardByUrl(targetUrl, text, deviceId, prof.secretKey) { success, code ->
-            if (!success && code != 403 && code != 429 && !targetIsRemote && prof.remoteUrl.isNotEmpty()) {
+            val primaryRtt = (SystemClock.elapsedRealtime() - primaryStart).coerceAtLeast(1L)
+            if (success) {
+                lastRttMs = primaryRtt
+                suppressNextSyncForText(text)
+                lastSyncEvent = "手动发送 · ${text.length} 字"
+                recordSyncHistory(isIncoming = false, text = text)
+                notifyStateListeners()
+                val okMsg = if (targetIsRemote) "已通过公网加密发送" else "已发送至电脑"
+                deliverManualResult(true, okMsg, showToastWhenNoCallback, callback)
+                return@sendClipboardByUrl
+            }
+
+            if (code != 403 && code != 429 && !targetIsRemote && prof.remoteUrl.isNotEmpty()) {
+                val fallbackStart = SystemClock.elapsedRealtime()
                 HttpUploader.sendClipboardByUrl(prof.remoteUrl, text, deviceId, prof.secretKey) { fbOk, fbCode ->
+                    val fallbackRtt = (SystemClock.elapsedRealtime() - fallbackStart).coerceAtLeast(1L)
                     if (fbOk) {
+                        lastRttMs = fallbackRtt
                         suppressNextSyncForText(text)
+                        lastSyncEvent = "手动发送 · ${text.length} 字"
+                        recordSyncHistory(isIncoming = false, text = text)
+                        notifyStateListeners()
+                        deliverManualResult(true, "已通过公网加密发送", showToastWhenNoCallback, callback)
                     } else if (fbCode == 403 || fbCode == 429) {
                         handleAuthOrRateError(true, fbCode, prof.secretKey)
-                    }
-                    mainHandler.post {
-                        val msg = when {
-                            fbOk -> "已通过公网加密发送"
-                            fbCode == 403 -> "配对密钥已失效，请重新扫码"
-                            fbCode == 429 -> "尝试次数过多已限流锁定"
-                            else -> "发送失败，请检查电脑状态"
-                        }
-                        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-                        callback?.invoke(fbOk)
+                        val errMsg = if (fbCode == 403) "配对密钥已失效，请重新扫码" else "尝试次数过多已限流锁定"
+                        deliverManualResult(false, errMsg, showToastWhenNoCallback, callback)
+                    } else if (retryRemaining > 0) {
+                        DebugLogger.log("SVC_SEND", "手动发送失败，600ms 后自动重试一次")
+                        mainHandler.postDelayed({
+                            workerExecutor.execute {
+                                sendTextManualInternal(text, showToastWhenNoCallback, retryRemaining - 1, callback)
+                            }
+                        }, 600L)
+                    } else {
+                        deliverManualResult(false, "发送失败，请检查电脑状态", showToastWhenNoCallback, callback)
                     }
                 }
+                return@sendClipboardByUrl
+            }
+
+            if (code == 403 || code == 429) {
+                handleAuthOrRateError(targetIsRemote, code, prof.secretKey)
+                val errMsg = if (code == 403) "配对密钥已失效，请重新扫码" else "尝试次数过多已限流锁定"
+                deliverManualResult(false, errMsg, showToastWhenNoCallback, callback)
+            } else if (retryRemaining > 0) {
+                DebugLogger.log("SVC_SEND", "手动发送失败 (code=$code)，600ms 后自动重试一次")
+                mainHandler.postDelayed({
+                    workerExecutor.execute {
+                        sendTextManualInternal(text, showToastWhenNoCallback, retryRemaining - 1, callback)
+                    }
+                }, 600L)
             } else {
-                if (success) {
-                    suppressNextSyncForText(text)
-                } else if (code == 403 || code == 429) {
-                    handleAuthOrRateError(targetIsRemote, code, prof.secretKey)
-                }
-                mainHandler.post {
-                    val msg = when {
-                        success -> "已发送至电脑"
-                        code == 403 -> "配对密钥已失效，请重新扫码"
-                        code == 429 -> "尝试次数过多已限流锁定"
-                        else -> "发送失败，请检查电脑是否在线"
-                    }
-                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-                    callback?.invoke(success)
-                }
+                deliverManualResult(false, "发送失败，请检查电脑是否在线", showToastWhenNoCallback, callback)
             }
         }
     }
 
-    fun sendCurrentClipboardManual() {
-        try {
-            var text: String? = if (ShizukuClipboardManager.isReady()) ShizukuClipboardManager.readClipboard() else null
-            if (text.isNullOrEmpty()) {
-                text = ShizukuClipboardManager.extractTextFromClipData(clipboardManager.primaryClip)
+    private fun deliverManualResult(
+        success: Boolean,
+        message: String,
+        showToastWhenNoCallback: Boolean,
+        callback: ((success: Boolean, message: String) -> Unit)?
+    ) {
+        mainHandler.post {
+            if (showToastWhenNoCallback || callback == null) {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
             }
-            if (!text.isNullOrEmpty()) {
-                sendTextManual(text)
-            } else {
-                Toast.makeText(applicationContext, "当前剪贴板为空或无读取权限", Toast.LENGTH_SHORT).show()
+            callback?.invoke(success, message)
+        }
+    }
+
+    fun sendCurrentClipboardManual(callback: ((success: Boolean, message: String) -> Unit)? = null) {
+        workerExecutor.execute {
+            try {
+                var text: String? = if (ShizukuClipboardManager.isReady()) {
+                    ShizukuClipboardManager.readClipboard()
+                } else {
+                    null
+                }
+                if (text.isNullOrEmpty()) {
+                    text = readSystemPrimaryClipSafe()
+                }
+                if (!text.isNullOrEmpty()) {
+                    sendTextManualInternal(
+                        text = text,
+                        showToastWhenNoCallback = (callback == null),
+                        retryRemaining = 1,
+                        callback = callback
+                    )
+                } else {
+                    deliverManualResult(false, "当前剪贴板为空或无读取权限", callback == null, callback)
+                }
+            } catch (e: Exception) {
+                deliverManualResult(false, "读取剪贴板异常: ${e.message}", callback == null, callback)
             }
-        } catch (e: Exception) {
-            Toast.makeText(applicationContext, "读取剪贴板异常: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1286,6 +1683,7 @@ class SyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         loadPreferences()
+        ShizukuPrivilegeHelper.triggerImmediateReconnect()
         if (connectionState != 1 && profile.isPaired()) {
             triggerFastReconnect("onStartCommand")
         }
@@ -1299,6 +1697,10 @@ class SyncForegroundService : Service() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         DebugLogger.logTrimMemory(level)
+        if (::pairingStore.isInitialized) {
+            pairingStore.flush()
+        }
+        DebugLogger.flush()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -1338,12 +1740,14 @@ class SyncForegroundService : Service() {
         workerExecutor.shutdownNow()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         ShizukuClipboardManager.unregisterListener()
-        ShizukuClipboardManager.stopPolling()
-        nsdHelper.stopDiscovery()
+        ShizukuPrivilegeHelper.stopDaemonClient()
+        HttpUploader.setWifiNetworkProvider(null)
         lanDiscovery.stopDiscovery()
         sseClient.disconnect()
-        localHttpServer?.stop()
-        localHttpServer = null
+        if (::pairingStore.isInitialized) {
+            pairingStore.flush()
+        }
+        DebugLogger.flush()
         instance = null
     }
 }

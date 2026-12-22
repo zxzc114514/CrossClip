@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn rejects_legacy_6_digit_pin() {
-        assert!(!is_valid_master_key("654321"));
+        assert!(!is_valid_master_key("523451"));
         assert!(decode_master_key("123456").is_err());
     }
 

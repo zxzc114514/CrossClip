@@ -1,8 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.CrossClip" parent="Theme.MaterialComponents.Light.NoActionBar">
         <item name="colorPrimary">@color/primary</item>
         <item name="colorPrimaryVariant">@color/primary_dark</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorOnPrimary">@color/on_primary</item>
         <item name="colorSecondary">@color/accent</item>
         <item name="colorOnSecondary">#FFFFFF</item>
         <item name="colorControlActivated">@color/accent</item>
@@ -10,6 +11,7 @@
         <item name="android:statusBarColor">@color/bg_color</item>
         <item name="android:navigationBarColor">@color/bg_color</item>
         <item name="android:windowLightStatusBar">true</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.CrossClip.BottomSheetDialog</item>
     </style>
 
     <style name="Theme.CrossClip.Transparent" parent="Theme.MaterialComponents.Light.NoActionBar">
@@ -18,9 +20,21 @@
         <item name="android:windowNoTitle">true</item>
     </style>
 
+    <style name="ThemeOverlay.CrossClip.BottomSheetDialog" parent="Theme.MaterialComponents.Light.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.CrossClip.BottomSheet</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/card_bg</item>
+    </style>
+
+    <style name="Widget.CrossClip.BottomSheet" parent="Widget.MaterialComponents.BottomSheet.Modal">
+        <item name="android:background">@drawable/bg_bottom_sheet</item>
+    </style>
+
     <style name="CrossClipButtonPrimary" parent="Widget.AppCompat.Button.Borderless">
         <item name="android:background">@drawable/bg_btn_primary</item>
-        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textColor">@color/on_primary</item>
         <item name="android:textAllCaps">false</item>
         <item name="android:fontFamily">sans-serif-medium</item>
         <item name="android:gravity">center</item>

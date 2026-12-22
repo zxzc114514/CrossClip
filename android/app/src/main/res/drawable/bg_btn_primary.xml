@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
-    android:color="#33FFFFFF">
+    android:color="@color/ripple_on_primary">
     <item>
         <selector>
             <item android:state_enabled="false">
                 <shape android:shape="rectangle">
-                    <solid android:color="#84827B" />
-                    <corners android:radius="10dp" />
+                    <solid android:color="@color/text_muted" />
+                    <corners android:radius="12dp" />
                 </shape>
             </item>
             <item>
                 <shape android:shape="rectangle">
                     <solid android:color="@color/primary" />
-                    <corners android:radius="10dp" />
+                    <corners android:radius="12dp" />
                 </shape>
             </item>
         </selector>

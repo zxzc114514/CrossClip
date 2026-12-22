@@ -15,7 +15,7 @@ class CrossClipV2ProtocolTest {
 
     @Test
     fun rejectsLegacySixDigitPinAndNonStrictBase64Url() {
-        assertFalse(CryptoUtil.isValidMasterKey("654321"))
+        assertFalse(CryptoUtil.isValidMasterKey("523451"))
         assertFalse(CryptoUtil.isValidMasterKey("123456"))
         assertFalse(CryptoUtil.isValidMasterKey(""))
         // 带 '=' 填充的应拒绝，严格对齐 Rust URL_SAFE_NO_PAD
@@ -83,16 +83,16 @@ class CrossClipV2ProtocolTest {
     @Test
     fun parsesV2PairingUriWithTrailingTextAndEnforcesHttpsRemote() {
         val key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-        val uriWithNotes = "请扫码 crossclip://pair?v=2&k=$key&d=win_demo&n=%E6%88%91%E7%9A%84%E7%94%B5%E8%84%91&p=18236&r=https%3A%2F%2Fclip.example.com&l=10.0.0.10%2C192.168.1.100 这是我的电脑"
+        val uriWithNotes = "请扫码 crossclip://pair?v=2&k=$key&d=win_7e30&n=%E6%88%91%E7%9A%84%E7%94%B5%E8%84%91&p=18236&r=https%3A%2F%2Fclip.example.com&l=10.0.0.50%2C172.16.3.139 这是我的电脑"
         val parsed = PairingUriParser.parse(uriWithNotes)
         assertNotNull(parsed)
         assertEquals(2, parsed!!.version)
         assertEquals(key, parsed.secretKey)
-        assertEquals("win_demo", parsed.deviceId)
+        assertEquals("win_7e30", parsed.deviceId)
         assertEquals("我的电脑", parsed.deviceName)
         assertEquals(18236, parsed.httpPort)
         assertEquals("https://clip.example.com", parsed.remoteUrl)
-        assertEquals(listOf("10.0.0.10", "192.168.1.100"), parsed.lanIps)
+        assertEquals(listOf("10.0.0.50", "172.16.3.139"), parsed.lanIps)
 
         // 拒绝明文 http:// 公网域名
         val insecureUri = "crossclip://pair?v=2&k=$key&d=win_1&n=PC&p=18236&r=http%3A%2F%2Finsecure.example.com"
@@ -101,6 +101,48 @@ class CrossClipV2ProtocolTest {
         assertEquals("", parsedInsecure!!.remoteUrl)
 
         // 拒绝弱 6 位 PIN
-        assertNull(PairingUriParser.parse("crossclip://pair?v=2&k=654321&d=win_1&n=PC&p=18236"))
+        assertNull(PairingUriParser.parse("crossclip://pair?v=2&k=523451&d=win_1&n=PC&p=18236"))
+    }
+
+    @Test
+    fun classifiesTailnetAndLanIpv4BoundariesStrictly() {
+        // Tailnet 100.64.0.0/10 边界命中，但不扩大 isPrivateLanIpv4
+        assertTrue(HttpUploader.isTailnetIp("100.64.0.0"))
+        assertTrue(HttpUploader.isTailnetIp("100.64.0.1"))
+        assertTrue(HttpUploader.isTailnetIp("100.100.100.200"))
+        assertTrue(HttpUploader.isTailnetIp("100.127.255.255"))
+        assertFalse(HttpUploader.isPrivateLanIpv4("100.64.0.1"))
+        assertTrue(HttpUploader.isLanOrTailnetIpv4("100.64.0.1"))
+        assertTrue(HttpUploader.isLanOrTailnetIpv4("100.127.255.254"))
+
+        // 越界与非法格式全部拒绝
+        assertFalse(HttpUploader.isTailnetIp("100.63.255.255"))
+        assertFalse(HttpUploader.isTailnetIp("100.128.0.0"))
+        assertFalse(HttpUploader.isTailnetIp("100.64.0.256"))
+        assertFalse(HttpUploader.isTailnetIp("100.064.0.1"))
+        assertFalse(HttpUploader.isTailnetIp("100.+64.0.1"))
+        assertFalse(HttpUploader.isTailnetIp("100.64.0"))
+        assertFalse(HttpUploader.isTailnetIp("100.64.0.1.2"))
+        assertFalse(HttpUploader.isTailnetIp("example.com"))
+        assertFalse(HttpUploader.isTailnetIp(""))
+
+        // RFC1918 私网保持原语义
+        assertTrue(HttpUploader.isPrivateLanIpv4("10.0.0.1"))
+        assertTrue(HttpUploader.isPrivateLanIpv4("172.16.0.1"))
+        assertTrue(HttpUploader.isPrivateLanIpv4("172.31.255.254"))
+        assertTrue(HttpUploader.isPrivateLanIpv4("192.168.1.1"))
+        assertFalse(HttpUploader.isTailnetIp("192.168.1.1"))
+        assertTrue(HttpUploader.isLanOrTailnetIpv4("192.168.1.1"))
+        assertFalse(HttpUploader.isLanOrTailnetIpv4("172.15.255.255"))
+        assertFalse(HttpUploader.isLanOrTailnetIpv4("172.32.0.1"))
+        assertFalse(HttpUploader.isLanOrTailnetIpv4("8.8.8.8"))
+
+        // URL 规范化：Tailnet 允许 http://，公网与越界地址拒绝明文 http://
+        assertEquals("http://100.64.1.2:18236", HttpUploader.normalizeBaseUrl("100.64.1.2"))
+        assertEquals("http://100.64.1.2:19000", HttpUploader.normalizeBaseUrl("100.64.1.2:19000"))
+        assertEquals("http://100.127.0.5:18236", HttpUploader.normalizeBaseUrl("http://100.127.0.5:18236"))
+        assertEquals("", HttpUploader.normalizeBaseUrl("http://100.128.0.5:18236"))
+        assertEquals("", HttpUploader.normalizeRemoteHttpsUrl("100.64.1.2"))
+        assertEquals("https://clip.example.com", HttpUploader.normalizeRemoteHttpsUrl("https://clip.example.com"))
     }
 }

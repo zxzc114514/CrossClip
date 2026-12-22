@@ -4,7 +4,6 @@ mod clipboard;
 mod config;
 mod crypto;
 mod ip_util;
-mod mdns;
 mod qr_window;
 mod server;
 mod udp_discovery;
@@ -13,8 +12,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Console::*;
@@ -54,6 +53,9 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 }
 
 static GLOBAL_STATE: Mutex<Option<AppState>> = Mutex::new(None);
+// 独立于 GLOBAL_STATE 的无锁同步原语，避免 WM_CLIPBOARDUPDATE 因 try_lock 失败丢事件
+static CLIP_NOTIFY_TX: OnceLock<SyncSender<()>> = OnceLock::new();
+static AUTO_SYNC_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct AppState {
@@ -65,7 +67,6 @@ pub struct AppState {
     pub remote_url: Option<String>,
     pub auto_sync: Arc<AtomicBool>,
     pub broadcaster: server::Broadcaster,
-    pub clip_notify_tx: Sender<()>,
     pub hwnd: isize,
 }
 
@@ -379,12 +380,13 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            // 严禁在 Win32 消息泵线程 sleep 或做网络加密，异步投递给专用剪贴板防抖线程
-            if let Ok(guard) = GLOBAL_STATE.try_lock() {
-                if let Some(ref state) = *guard {
-                    if state.auto_sync.load(Ordering::SeqCst) {
-                        let _ = state.clip_notify_tx.send(());
-                    }
+            // 严禁在 Win32 消息泵线程 sleep 或做网络加密，无锁投递给专用剪贴板防抖线程
+            if AUTO_SYNC_FLAG
+                .get()
+                .map_or(false, |flag| flag.load(Ordering::SeqCst))
+            {
+                if let Some(tx) = CLIP_NOTIFY_TX.get() {
+                    let _ = tx.try_send(());
                 }
             }
             0
@@ -561,11 +563,13 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "未检测到局域网 IP".to_string());
     let auto_sync_arc = Arc::new(AtomicBool::new(cfg.auto_sync));
+    let _ = AUTO_SYNC_FLAG.set(auto_sync_arc.clone());
 
     let broadcaster = server::Broadcaster::new(secret_key_arc.clone(), cfg.device_id.clone());
 
     // 1. 专用剪贴板事件防抖处理线程（彻底解耦 Win32 消息泵，0 阻塞）
-    let (clip_notify_tx, clip_notify_rx) = channel::<()>();
+    let (clip_notify_tx, clip_notify_rx) = sync_channel::<()>(1);
+    let _ = CLIP_NOTIFY_TX.set(clip_notify_tx);
     {
         let broadcaster_clip = broadcaster.clone();
         let auto_sync_clip = auto_sync_arc.clone();
@@ -590,10 +594,7 @@ fn main() {
         cfg.http_port,
     );
 
-    // 3. 启动 mDNS 广播（已修复 WSL vEthernet 过滤，优先绑定真实 WLAN 网卡）
-    let _mdns = mdns::start_mdns_broadcast(&cfg.device_name, cfg.http_port, &cfg.device_id);
-
-    // 4. 启动 HTTP/SSE v2 服务
+    // 3. 启动 HTTP/SSE v2 服务
     let on_received = Arc::new(move |_text: String, _sender: String| {});
     server::start_http_server(
         cfg.http_port,
@@ -604,19 +605,19 @@ fn main() {
         on_received,
     );
 
-    // 5. 低频剪贴板兜底线程（2500ms）
+    // 4. 低频剪贴板兜底线程（15000ms，无锁序列号过滤）
     let auto_sync_for_poll = auto_sync_arc.clone();
     let broadcaster_for_poll = broadcaster.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        std::thread::sleep(std::time::Duration::from_millis(15000));
         if auto_sync_for_poll.load(Ordering::SeqCst) {
-            if let Some(text) = crate::clipboard::on_clipboard_updated() {
+            if let Some(text) = crate::clipboard::poll_clipboard_if_changed() {
                 broadcaster_for_poll.broadcast_text(&text);
             }
         }
     });
 
-    // 6. 顶层无父隐藏窗口 + 托盘消息循环（确保无条件接收 WM_QUERYENDSESSION / WM_ENDSESSION）
+    // 5. 顶层无父隐藏窗口 + 托盘消息循环（确保无条件接收 WM_QUERYENDSESSION / WM_ENDSESSION）
     unsafe {
         let class_name = to_wide("CrossClipTrayWndMainV2");
         let wnd_class = WNDCLASSEXW {
@@ -659,7 +660,6 @@ fn main() {
             remote_url: cfg.remote_url.clone(),
             auto_sync: auto_sync_arc,
             broadcaster,
-            clip_notify_tx,
             hwnd: hwnd as isize,
         };
         *GLOBAL_STATE.lock().unwrap() = Some(state);
